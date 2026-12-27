@@ -401,6 +401,87 @@ def sample_e2e_test() -> str:
 	memory=4096,
 	timeout=3 * 60 * 60,
 )
+def ab_repeated_benchmark() -> str:
+	"""Run N alternating same-container A/B pairs (B/O, O/B, ...) to measure true non-inflated speedup."""
+	_ensure_persistent_paths()
+	os.chdir(APP_ROOT)
+	import re
+	import statistics
+	import torch
+
+	repeats = int(os.environ.get("FACEFUSION_AB_REPEATS", "5"))
+	common_args = _readme_benchmark_args()
+	requested_providers = {
+		provider.strip().lower()
+		for provider in BENCHMARK_PROVIDERS.split(",")
+		if provider.strip()
+	}
+	providers = tuple(provider for provider in ("cuda", "tensorrt") if provider in requested_providers)
+	if not providers:
+		raise ValueError("FACEFUSION_BENCHMARK_PROVIDERS must include cuda and/or tensorrt")
+
+	gpu_name = torch.cuda.get_device_name(0)
+	print(f"=== REPEATED ALTERNATING A/B: GPU={GPU_TYPE} ({gpu_name}), CPU={CPU_COUNT}, repeats={repeats}, providers={providers} ===", flush=True)
+
+	row_re = re.compile(
+		r"\|\s*\.assets/examples/target-240p\.mp4\s*\|\s*5\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|"
+	)
+
+	data: dict[str, dict[str, list[tuple[float, float]]]] = {
+		p: {"0": [], "1": []} for p in providers
+	}
+
+	for provider in providers:
+		for trial in range(repeats):
+			order = (("BASELINE", "0"), ("OPTIMIZED", "1")) if trial % 2 == 0 else (("OPTIMIZED", "1"), ("BASELINE", "0"))
+			for label, host_opt in order:
+				cmd = [
+					sys.executable,
+					"facefusion.py",
+					"benchmark",
+					"--execution-providers",
+					provider,
+					*common_args,
+				]
+				env = {**os.environ, "OMP_NUM_THREADS": "1", "FACEFUSION_HOST_OPT": host_opt}
+				res = subprocess.run(cmd, cwd=APP_ROOT, check=False, capture_output=True, text=True, env=env, timeout=30 * 60)
+				if res.returncode != 0:
+					print(res.stdout[-2000:], res.stderr[-2000:], flush=True)
+					raise RuntimeError(f"Trial {trial+1} {label} {provider} failed with exit code {res.returncode}")
+				m = row_re.search(res.stdout + "\n" + res.stderr)
+				if not m:
+					raise RuntimeError(f"Could not parse benchmark row for trial {trial+1} {label} {provider}")
+				avg_s, _, _, fps = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+				data[provider][host_opt].append((avg_s, fps))
+				print(f"[{provider}] trial={trial+1}/{repeats} {label:9s} -> avg={avg_s:.2f}s, fps={fps:.2f}", flush=True)
+
+	summary_lines = [f"\n=== SUMMARY ({GPU_TYPE}, CPU={CPU_COUNT}, {repeats} paired 5-cycle trials) ==="]
+	for provider in providers:
+		b_lat = [x[0] for x in data[provider]["0"]]
+		b_fps = [x[1] for x in data[provider]["0"]]
+		o_lat = [x[0] for x in data[provider]["1"]]
+		o_fps = [x[1] for x in data[provider]["1"]]
+		paired_sp = [o / b for b, o in zip(b_fps, o_fps)]
+		summary_lines.append(
+			f"{provider.upper():8s} | "
+			f"BASE avg={statistics.mean(b_lat):.3f}s (med={statistics.median(b_lat):.3f}s, {statistics.mean(b_fps):.2f} FPS) | "
+			f"OPT avg={statistics.mean(o_lat):.3f}s (med={statistics.median(o_lat):.3f}s, {statistics.mean(o_fps):.2f} FPS) | "
+			f"Paired Speedup: mean={statistics.mean(paired_sp):.4f}x, med={statistics.median(paired_sp):.4f}x, "
+			f"min={min(paired_sp):.4f}x, max={max(paired_sp):.4f}x"
+		)
+	summary = "\n".join(summary_lines)
+	print(summary, flush=True)
+	return summary
+
+
+@app.function(
+	image=IMAGE,
+	gpu=GPU_TYPE,
+	volumes={str(ASSETS_ROOT): MODEL_VOLUME},
+	cpu=CPU_COUNT,
+	memory=4096,
+	timeout=3 * 60 * 60,
+)
 def ab_benchmark() -> str:
 	"""Run baseline (FACEFUSION_HOST_OPT=0) and optimized (FACEFUSION_HOST_OPT=1) back-to-back on the exact same GPU/CPU container."""
 	_ensure_persistent_paths()

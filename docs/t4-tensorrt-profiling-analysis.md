@@ -59,10 +59,16 @@ the Modal Volume `facefusion-fast-profiles`:
      `cpu=2`).
    - On **L4**, still mostly GPU-bound: **`1.022×–1.026×`** (`1.69 s -> 1.65 s`
      at `cpu=1`, `1.85 s -> 1.81 s` at `cpu=2`).
-   - On **A100-40GB**, GPU time is shorter than host CPU time, so the exact
-     same host optimizations deliver a true **`1.274×–1.287×`** speedup
-     (`1.44 s -> 1.13 s` at `cpu=1`, `1.42 s -> 1.10 s` / **`245.34 FPS`** at
-     `cpu=2`).
+   - On **A100-40GB**, GPU time is shorter than host CPU time, so across
+     **10 alternating same-container 5-cycle A/B trials** (50 baseline + 50
+     optimized cycles on `ap-dj3FGAbYrl1AnI74qOdkFE` and
+     `ap-gK6bGVLhznxB0aq9apaBka`), the exact same host optimizations deliver a
+     true **`1.118×`** speedup on TensorRT (`1.222 s -> 1.093 s`, **`221.38 ->
+     247.02 FPS`**, 10/10 wins, 5.8× lower jitter) and **`1.091×`** on CUDA
+     (`1.585 s -> 1.453 s`, `170.46 -> 185.88 FPS`, 10/10 wins).
+4. **Only realistic lossless path for further T4 / L4 speedup**: rewrite
+   `hyperswap_1c_256.onnx` for dynamic batch (`B=4/8`) + rebuild an
+   opt-level-5 TensorRT FP16 engine + pipelined cross-frame batching.
 
 ## Stage timings: Baseline vs Post-Optimization (PyTorch Profiler on T4)
 

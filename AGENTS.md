@@ -245,12 +245,17 @@ safety before launch.
 - `modal_app.py::visual_quality_check` compares headless T4 outputs on the
   exact README 240p workload (`tensorrt` vs `cuda` FP32 reference) and reports
   PSNR, SSIM, and MAE across all 270 frames.
-- `modal_app.py::ab_benchmark` runs unmodified upstream behavior
-  (`FACEFUSION_HOST_OPT=0`) and optimized behavior (`FACEFUSION_HOST_OPT=1`)
-  back-to-back in fresh subprocesses on the exact same physical GPU/CPU
-  container (configurable via `FACEFUSION_MODAL_GPU` and `FACEFUSION_MODAL_CPU`)
-  to eliminate cloud host/clock variance and first-build vs cache-reuse
-  confounding.
+- `modal_app.py::ab_benchmark` runs unmodified upstream `kan06avni/facefusion`
+  behavior (`FACEFUSION_HOST_OPT=0`) and our fork's optimized behavior
+  (`FACEFUSION_HOST_OPT=1`) back-to-back in fresh subprocesses on the exact
+  same physical GPU/CPU container.
+- `modal_app.py::ab_repeated_benchmark` is the **mandatory speedup-validation
+  protocol**: it runs `N` alternating same-container paired 5-cycle trials
+  (`B→O`, `O→B`, `B→O`, ..., default `N=5` per container across 2 containers =
+  10 paired trials / 50+50 cycles) comparing baseline (`kan06avni/facefusion`
+  `5659164e`) against our fork's optimized branch, eliminating cloud host/clock
+  variance, first-build vs cache-reuse confounding, and first-run OS page-cache
+  bias.
 - `facefusion/benchmarker.py` owns warmup and measured-cycle behavior. Do not
   replace it with a custom timing loop.
 - `facefusion/profiler.py` is opt-in through `FACEFUSION_PROFILE=1`; it owns
@@ -277,34 +282,38 @@ Verified T4 first-build baseline results on the same workload (unmodified commit
 | CUDA | 5.53 s | 5.51 s | 5.57 s | 48.83 |
 | TensorRT | 3.00 s | 2.94 s | 3.15 s | 90.01 |
 
-Verified **same-container warm cache-reuse A/B results** (`modal_app.py::ab_benchmark`, TensorRT, 240p, 5 warm cycles, `FACEFUSION_HOST_OPT=0` vs `1` back-to-back on the exact same physical GPU container):
+Verified **10-trial alternating same-container A/B results on A100-40GB**
+(`modal_app.py::ab_repeated_benchmark`, `cpu=2`, 2 independent containers
+`ap-dj3FGAbYrl1AnI74qOdkFE` and `ap-gK6bGVLhznxB0aq9apaBka`, 5 alternating
+`B→O`/`O→B` pairs each = **50 baseline cycles + 50 optimized cycles** per
+provider, baseline = `kan06avni/facefusion` `5659164e`, optimized = our
+`t4-tensorrt-opt` branch):
 
-| GPU | CPU | Modal App ID | Baseline (`HOST_OPT=0`) | Optimized (`HOST_OPT=1`) | True Speedup |
+| Provider | Baseline (`HOST_OPT=0`) Mean ± SD (Median) | Optimized (`HOST_OPT=1`) Mean ± SD (Median) | True Paired Speedup Mean (Median) | Range | Win Rate |
+| --- | --- | --- | ---: | --- | ---: |
+| CUDA | 1.585 ± 0.048 s (1.575 s) / 170.46 ± 5.08 FPS | 1.453 ± 0.049 s (1.445 s) / 185.88 ± 6.05 FPS | **1.091× (1.094×)** | 1.017×–1.169× | 10/10 |
+| **TensorRT** | 1.222 ± 0.052 s (1.220 s) / 221.38 ± 9.65 FPS | **1.093 ± 0.009 s** (1.090 s) / **247.02 ± 2.04 FPS** | **1.118× (1.118×)** | 1.055×–1.195× | 10/10 |
+
+Verified **single-trial same-container warm cache-reuse A/B results** across T4, L4, and A100 (`modal_app.py::ab_benchmark`, TensorRT, 240p, 5 warm cycles):
+
+| GPU | CPU | Modal App ID | Baseline (`HOST_OPT=0`) | Optimized (`HOST_OPT=1`) | Same-Container Speedup |
 | --- | ---: | --- | --- | --- | ---: |
 | T4 | 1 | `ap-b0vVX81xX2RPpCEJbmgEfn` | 2.43 s / 111.12 FPS | 2.42 s / 111.36 FPS | **1.002×** (GPU-bound) |
 | T4 | 2 | `ap-Wz7Eun2QGf5s94srQ6K49g` | 2.64 s / 102.36 FPS | 2.60 s / 103.75 FPS | **1.014×** (GPU-bound) |
 | L4 | 1 | `ap-rtVM9n03uTkHizTHSYwrco` | 1.69 s / 159.81 FPS | 1.65 s / 163.27 FPS | **1.022×** (GPU-bound) |
 | L4 | 2 | `ap-62cYfUxfdCkAc6ks1V7TdW` | 1.85 s / 145.79 FPS | 1.81 s / 149.52 FPS | **1.026×** (GPU-bound) |
-| A100-40GB | 1 | `ap-FvjjnKVdYPcqiVdcDqYlPr` | 1.44 s / 187.48 FPS | 1.13 s / 238.78 FPS | **1.274×** (CPU-bound) |
-| A100-40GB | 2 | `ap-sELtiCAY3rNeePeWToJkWW` | 1.42 s / 190.66 FPS | 1.10 s / 245.34 FPS | **1.287×** (CPU-bound) |
 
-Important scientific correction: comparing a warm cache-reuse T4 run (`2.44 s`)
-against the first-build T4 baseline (`3.00 s`) produced an apparent `1.231×`
-speedup that was actually a first-build vs cache-reuse artifact. On a warm
-cache-reuse T4 container, unmodified baseline is already `2.43–2.64 s` against
-a `2.285 s` merged GPU kernel floor, so host optimizations yield only
-`1.002×–1.014×` on T4 (and `1.022×–1.026×` on L4), while delivering a true
-`1.274×–1.287×` speedup on A100-40GB where GPU time is shorter than host time.
-Both T4 TensorRT (host-only) and T4 CUDA EP reached formal stop decisions; see
-`docs/t4-optimization-stop-report.md`. Visual quality is **99.71% SSIM
-(53.09 dB PSNR)** vs FP32 CUDA reference (`ap-lGAa0CMOqfSkTbjn8L3ERf`).
+**Mandatory measurement policy**:
+- Always benchmark baseline (`kan06avni/facefusion` `5659164e`, NOT stock FaceFusion 3.5.1 and NOT README numbers) against our fork's optimized branch using **alternating multi-trial same-container A/B** (`modal_app.py::ab_repeated_benchmark`, >= 5–10 paired 5-cycle trials).
+- Never claim a speedup from a single run, from comparing separate containers, or from comparing a warm cache-reuse run against an initial first-build run. (On A100, single-trial A/B inflated TensorRT to `1.287×` due to first-run OS page-cache effects and separate Apps inflated it to `1.456×` due to host jitter; the true 10-trial alternating A/B speedup is **`1.118×`** on TensorRT and **`1.091×`** on CUDA, with 5.8× lower latency jitter.)
+- **Only realistic path for further lossless speedup on T4 and L4** (without INT8 quantization or visual-quality loss): **rewrite `hyperswap_1c_256.onnx` for dynamic batch (`B=4/8`) + rebuild an opt-level-5 TensorRT FP16 engine + pipelined cross-frame batching** (overlapped CPU decode/warp ‖ GPU TRT batch ‖ CPU paste/encode). Host-only optimizations have reached their Amdahl's Law floor on T4 (`2.285 s` merged GPU kernels) and L4; see `docs/t4-optimization-stop-report.md`. Visual quality is **99.71% SSIM (53.09 dB PSNR)** vs FP32 CUDA reference (`ap-lGAa0CMOqfSkTbjn8L3ERf`).
 
-Reference pass/fail thresholds derived from the original T4 baseline:
+Reference summary:
 
-| Provider | Original T4 first-build baseline | Warm cache-reuse T4 baseline | Current T4 status |
+| Provider | Original T4 first-build | Warm cache-reuse T4 A/B | 10-trial alternating A100-40GB A/B |
 | --- | --- | --- | --- |
-| CUDA | 5.53 s / 48.83 FPS | 5.48–5.54 s / 48.74–49.30 FPS | 1.010× (stopped) |
-| TensorRT | 3.00 s / 90.01 FPS | 2.43–2.64 s / 102.36–111.12 FPS | 1.002–1.014× true A/B (stopped on T4; 1.274–1.287× on A100) |
+| CUDA | 5.53 s / 48.83 FPS | 5.48–5.54 s / 1.010× (stopped) | 1.585 s → 1.453 s (**1.091×**, 10/10 wins) |
+| TensorRT | 3.00 s / 90.01 FPS | 2.43–2.64 s / 1.002–1.014× (stopped) | 1.222 s → 1.093 s (**1.118×**, 10/10 wins) |
 
 Use the same latency/FPS metric and five-cycle workload for every comparison.
 Do not count profiler-overhead runs as speedup evidence.
