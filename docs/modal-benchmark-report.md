@@ -32,14 +32,11 @@ This report records the completed T4 run as the operational comparison for the
 README baseline because its results are the closest match; it does not make an
 unsupported claim about undocumented README hardware.
 
-## Modal results
+## Historical first-build Modal runs (do not mix with warm cache-reuse runs)
 
-T4 is the sole current benchmark and profiling reference because it is the
-closest measured match to the README. The A100 and L4 rows below are retained
-as historical results only; do not use those GPUs for new benchmark or
-profiling runs unless the user explicitly overrides this policy.
-
-These results use the same reference media and benchmark settings.
+These initial runs were recorded during the first TensorRT engine-build phase
+on each GPU (where the same process spent ~2,650 s building T4 engines and
+~2,827 s building L4 engines before the warm cycles):
 
 | GPU | Provider | Average | Fastest | Slowest | Relative FPS |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -50,15 +47,11 @@ These results use the same reference media and benchmark settings.
 | T4 | CUDA | 5.53 s | 5.51 s | 5.57 s | 48.83 |
 | T4 | TensorRT | 3.00 s | 2.94 s | 3.15 s | 90.01 |
 
-The T4 is closest numerically to the README: 1.4% lower on CUDA and 4.1%
-lower on TensorRT. The L4 is faster than the README on both providers. A later
-L4 TensorRT cache-reuse run reached 1.66 s / 162.58 FPS; that result should not
-be mixed into the first-build comparison above.
-
-The first TensorRT engine-build work is separate from the reported warm-cycle
-table. The completed runs spent approximately 2,827 seconds on the initial L4
-TensorRT processing phase and 2,650 seconds on the initial T4 phase before
-their warm-cycle measurements.
+**Critical methodological note**: never compare a fresh warm cache-reuse run
+against these first-build numbers. On a fresh warm cache-reuse container,
+unmodified upstream TensorRT already runs at `2.43–2.64 s` on T4 and
+`1.69–1.85 s` on L4. Always use same-container A/B (`modal_app.py::ab_benchmark`)
+as recorded below.
 
 ## Persistent TensorRT cache
 

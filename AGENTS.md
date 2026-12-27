@@ -245,6 +245,12 @@ safety before launch.
 - `modal_app.py::visual_quality_check` compares headless T4 outputs on the
   exact README 240p workload (`tensorrt` vs `cuda` FP32 reference) and reports
   PSNR, SSIM, and MAE across all 270 frames.
+- `modal_app.py::ab_benchmark` runs unmodified upstream behavior
+  (`FACEFUSION_HOST_OPT=0`) and optimized behavior (`FACEFUSION_HOST_OPT=1`)
+  back-to-back in fresh subprocesses on the exact same physical GPU/CPU
+  container (configurable via `FACEFUSION_MODAL_GPU` and `FACEFUSION_MODAL_CPU`)
+  to eliminate cloud host/clock variance and first-build vs cache-reuse
+  confounding.
 - `facefusion/benchmarker.py` owns warmup and measured-cycle behavior. Do not
   replace it with a custom timing loop.
 - `facefusion/profiler.py` is opt-in through `FACEFUSION_PROFILE=1`; it owns
@@ -480,6 +486,7 @@ Primary files:
   the current comparison reference
 - `docs/t4-tensorrt-profiling-analysis.md` — local trace analysis, hotspot
   ranking, and post-optimization profiler comparison
-- `docs/t4-optimization-stop-report.md` — accepted T4 optimizations, 1.231×
-  TensorRT speedup validation, visual-quality metrics, Amdahl's Law ceiling,
-  and formal stop decisions for rejected experiments
+- `docs/t4-optimization-stop-report.md` — same-container A/B benchmark results
+  across T4, L4, and A100-40GB (`cpu=1` and `cpu=2`), visual-quality metrics,
+  Amdahl's Law GPU floor (`2.285 s` on T4), and formal stop decisions for
+  T4 TensorRT host-only, native `tensorrt_runner.py`, and CUDA EP
