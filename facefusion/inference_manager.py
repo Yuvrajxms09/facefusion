@@ -1,6 +1,8 @@
 import importlib
+import os
 import random
 import threading
+from pathlib import Path
 from time import sleep, time
 from typing import List, Optional
 
@@ -70,7 +72,39 @@ def clear_inference_pool(module_name : str, model_names : List[str]) -> None:
 			del INFERENCE_POOL_SET[app_context][inference_context]
 
 
+def resolve_dynbatch_size() -> int:
+    env_val = os.environ.get('FACEFUSION_DYNBATCH_SIZE')
+    if env_val:
+        try:
+            return max(2, int(env_val))
+        except ValueError:
+            pass
+    try:
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            # Turing (T4 sm75) peaks at B=4 (1.297x); Ampere/Ada (A100/L4 sm80+) peaks at B=8 (1.457x / 1.176x)
+            return 4 if (major, minor) <= (7, 5) else 8
+    except Exception:
+        pass
+    return 4
+
+
+def _is_dynbatch_enabled_for_model(model_path : str, execution_providers : List[ExecutionProvider]) -> bool:
+    if os.environ.get('FACEFUSION_DYNBATCH', '1') in ('0', 'false', 'False'):
+        return False
+    lower_providers = [p.lower() for p in execution_providers]
+    allow_cuda = os.environ.get('FACEFUSION_DYNBATCH_CUDA', '0') in ('1', 'true', 'True')
+    if 'tensorrt' not in lower_providers and not (allow_cuda and 'cuda' in lower_providers):
+        return False
+    base_name = os.path.basename(model_path).lower()
+    return 'hyperswap' in base_name
+
+
 def create_inference_session(model_path : str, execution_device_id : str, execution_providers : List[ExecutionProvider]) -> InferenceSession:
+    use_dynbatch = _is_dynbatch_enabled_for_model(model_path, execution_providers)
+    if use_dynbatch:
+        from facefusion.onnx_dynbatch import get_or_create_dynamic_batch_model
+        model_path = get_or_create_dynamic_batch_model(model_path)
     model_file_name = get_file_name(model_path)
     start_time = time()
 
@@ -114,6 +148,19 @@ def create_inference_session(model_path : str, execution_device_id : str, execut
                             # TensorRT-specific optimizations (no stream options needed)
                             provider_options.setdefault('trt_fp16_enable', True)
                             provider_options.setdefault('trt_timing_cache_enable', True)
+                            if use_dynbatch:
+                                max_b = resolve_dynbatch_size()
+                                opt_b = max_b
+                                dyn_cache = os.environ.get('FACEFUSION_TRT_DYNBATCH_CACHE_PATH', f'.caches/trt_dynbatch_b{max_b}')
+                                Path(dyn_cache).mkdir(parents=True, exist_ok=True)
+                                provider_options['trt_engine_cache_enable'] = True
+                                provider_options['trt_engine_cache_path'] = dyn_cache
+                                provider_options['trt_timing_cache_enable'] = True
+                                provider_options['trt_timing_cache_path'] = dyn_cache
+                                provider_options['trt_builder_optimization_level'] = 5
+                                provider_options['trt_profile_min_shapes'] = 'source:1x512,target:1x3x256x256'
+                                provider_options['trt_profile_opt_shapes'] = f'source:{opt_b}x512,target:{opt_b}x3x256x256'
+                                provider_options['trt_profile_max_shapes'] = f'source:{max_b}x512,target:{max_b}x3x256x256'
                         updated_providers.append((provider, provider_options))
                     else:
                         updated_providers.append((provider, options))

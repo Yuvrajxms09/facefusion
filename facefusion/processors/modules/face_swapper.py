@@ -1334,6 +1334,145 @@ def extract_source_face(source_vision_frames : List[VisionFrame]) -> Optional[Fa
 	return get_average_face(source_faces)
 
 
+def prepare_frames_batch(
+	target_frames : List[VisionFrame],
+	reference_vision_frame : VisionFrame,
+	source_vision_frames : List[VisionFrame],
+) -> Tuple[List[VisionFrame], List[Tuple[int, Face, Optional[str], numpy.ndarray, List[numpy.ndarray]]], Optional[numpy.ndarray], Optional[numpy.ndarray]]:
+	"""Stage 1 (CPU): sequentially detect, track, warp, mask, and SIMD-preprocess a batch of frames."""
+	out_frames : List[VisionFrame] = [ frame.copy() for frame in target_frames ]
+	source_face = _get_cached_source_face(source_vision_frames)
+	if source_face is None or not target_frames:
+		return out_frames, [], None, None
+
+	model_options = get_model_options()
+	model_type = model_options.get('type')
+	model_template = model_options.get('template')
+	pixel_boost_size = unpack_resolution(state_manager.get_item('face_swapper_pixel_boost'))
+	mask_types = state_manager.get_item('face_mask_types') or []
+	mask_blur = state_manager.get_item('face_mask_blur')
+	mask_padding = state_manager.get_item('face_mask_padding')
+
+	base_source_emb = _get_cached_source_embedding(source_face)
+	if base_source_emb is None:
+		base_source_emb = prepare_source_embedding(source_face)
+
+	tracker_instance = face_tracker.get_tracker()
+	tracking_enabled = face_tracker.is_enabled()
+
+	crops_nchw : List[numpy.ndarray] = []
+	source_embs : List[numpy.ndarray] = []
+	meta_list : List[Tuple[int, Face, Optional[str], numpy.ndarray, List[numpy.ndarray]]] = []
+
+	for frame_idx, target_frame in enumerate(target_frames):
+		with profiler.stage('face_detection'):
+			target_faces = select_faces(reference_vision_frame, target_frame)
+		if not target_faces:
+			continue
+		for target_face in target_faces:
+			track_token : Optional[str] = None
+			try:
+				with profiler.stage('face_tracking'):
+					track_id = tracker_instance.get_track_token(target_face)
+					if track_id is not None:
+						track_token = str(track_id)
+					if tracking_enabled and not tracker_instance.should_use_face(target_face):
+						continue
+			except Exception:
+				track_token = None
+
+			with profiler.stage('crop_preprocessing'):
+				crop_frame, affine_matrix = warp_face_by_face_landmark_5(
+					out_frames[frame_idx],
+					target_face.landmark_set.get('5/68'),
+					model_template,
+					pixel_boost_size,
+					track_token = track_token,
+				)
+				crop_masks : List[numpy.ndarray] = []
+				if 'box' in mask_types:
+					crop_masks.append(create_box_mask(crop_frame, mask_blur, mask_padding))
+				if 'occlusion' in mask_types:
+					crop_masks.append(create_occlusion_mask(crop_frame))
+				crop_tensor = prepare_crop_frame(crop_frame)
+
+			balanced = balance_source_embedding(base_source_emb, target_face.embedding)
+			source_embs.append(balanced)
+			crops_nchw.append(crop_tensor)
+			meta_list.append((frame_idx, target_face, track_token, affine_matrix, crop_masks))
+
+	if not crops_nchw:
+		return out_frames, [], None, None
+
+	source_batch = numpy.ascontiguousarray(numpy.concatenate(source_embs, axis = 0), dtype = numpy.float32)
+	target_batch = numpy.ascontiguousarray(numpy.concatenate(crops_nchw, axis = 0), dtype = numpy.float32)
+	return out_frames, meta_list, source_batch, target_batch
+
+
+def infer_frames_batch(
+	source_batch : numpy.ndarray,
+	target_batch : numpy.ndarray,
+	max_batch : int,
+) -> numpy.ndarray:
+	"""Stage 2 (GPU): run batched ORT TensorRT/CUDA inference in chunks <= max_batch."""
+	face_swapper = get_inference_pool().get('face_swapper')
+	total = int(target_batch.shape[0])
+	if total <= max_batch:
+		with profiler.stage('face_swap_inference'):
+			with conditional_thread_semaphore():
+				return face_swapper.run(None, { 'source': source_batch, 'target': target_batch })[0]
+
+	parts : List[numpy.ndarray] = []
+	cursor = 0
+	while cursor < total:
+		end = min(cursor + max_batch, total)
+		s_chunk = numpy.ascontiguousarray(source_batch[cursor:end])
+		t_chunk = numpy.ascontiguousarray(target_batch[cursor:end])
+		with profiler.stage('face_swap_inference'):
+			with conditional_thread_semaphore():
+				parts.append(face_swapper.run(None, { 'source': s_chunk, 'target': t_chunk })[0])
+		cursor = end
+	return numpy.concatenate(parts, axis = 0)
+
+
+def postprocess_frames_batch(
+	out_frames : List[VisionFrame],
+	meta_list : List[Tuple[int, Face, Optional[str], numpy.ndarray, List[numpy.ndarray]]],
+	swapped_batch : numpy.ndarray,
+) -> List[VisionFrame]:
+	"""Stage 3 (CPU): normalize crops and paste back into frames."""
+	mask_types = state_manager.get_item('face_mask_types') or []
+	has_area = 'area' in mask_types
+	has_region = 'region' in mask_types
+	mask_areas = state_manager.get_item('face_mask_areas') if has_area else None
+	mask_regions = state_manager.get_item('face_mask_regions') if has_region else None
+
+	for idx, (frame_idx, target_face, track_token, affine_matrix, crop_masks) in enumerate(meta_list):
+		swapped_crop = normalize_crop_frame(swapped_batch[idx])
+		if has_area:
+			face_landmark_68 = cv2.transform(target_face.landmark_set.get('68').reshape(1, -1, 2), affine_matrix).reshape(-1, 2)
+			crop_masks.append(create_area_mask(swapped_crop, face_landmark_68, mask_areas))
+		if has_region:
+			crop_masks.append(create_region_mask(swapped_crop, mask_regions))
+
+		if len(crop_masks) == 1:
+			crop_mask = crop_masks[0]
+		elif crop_masks:
+			crop_mask = numpy.minimum.reduce(crop_masks).clip(0, 1)
+		else:
+			crop_mask = numpy.ones(swapped_crop.shape[:2], dtype = numpy.float32)
+
+		out_frames[frame_idx] = paste_back(
+			out_frames[frame_idx],
+			swapped_crop,
+			crop_mask,
+			affine_matrix,
+			track_token = track_token,
+			copy_frame = False,
+		)
+	return out_frames
+
+
 def process_frame(inputs : FaceSwapperInputs) -> VisionFrame:
     reference_vision_frame = inputs.get('reference_vision_frame')
     source_vision_frames = inputs.get('source_vision_frames')

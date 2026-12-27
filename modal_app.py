@@ -25,6 +25,9 @@ ASSETS_ROOT = APP_ROOT / ".assets"
 TEMP_ROOT = ASSETS_ROOT / "runtime" / "temp"
 JOBS_ROOT = ASSETS_ROOT / "runtime" / "jobs"
 TRT_CACHE_ROOT = ASSETS_ROOT / "trt-cache"
+DYNBATCH_ONNX_CACHE_ROOT = ASSETS_ROOT / "dynbatch-models"
+DYNBATCH_SIZE = int(os.environ.get("FACEFUSION_DYNBATCH_SIZE", "4" if GPU_TYPE == "T4" else "8"))
+TRT_DYNBATCH_CACHE_ROOT = ASSETS_ROOT / f"trt-dynbatch-cache-b{DYNBATCH_SIZE}"
 PROFILE_ROOT = Path("/root/facefusion-profiles")
 
 MODEL_VOLUME = modal.Volume.from_name(
@@ -55,6 +58,10 @@ IMAGE = (
 			"LD_LIBRARY_PATH": "/usr/local/lib/python3.11/site-packages/tensorrt_libs",
 			"FACEFUSION_BENCHMARK_PROVIDERS": BENCHMARK_PROVIDERS,
 			"FACEFUSION_MODAL_GPU": GPU_TYPE,
+			"FACEFUSION_DYNBATCH": os.environ.get("FACEFUSION_DYNBATCH", "1"),
+			"FACEFUSION_DYNBATCH_SIZE": str(DYNBATCH_SIZE),
+			"FACEFUSION_DYNBATCH_CUDA": os.environ.get("FACEFUSION_DYNBATCH_CUDA", "0"),
+			"FACEFUSION_AB_REPEATS": os.environ.get("FACEFUSION_AB_REPEATS", "5"),
 		}
 	)
 	.add_local_dir(
@@ -89,9 +96,11 @@ app = modal.App(APP_NAME, image=IMAGE)
 
 
 def _ensure_persistent_paths() -> None:
-	for path in (ASSETS_ROOT / "models", TEMP_ROOT, JOBS_ROOT, TRT_CACHE_ROOT):
+	for path in (ASSETS_ROOT / "models", TEMP_ROOT, JOBS_ROOT, TRT_CACHE_ROOT, DYNBATCH_ONNX_CACHE_ROOT, TRT_DYNBATCH_CACHE_ROOT):
 		path.mkdir(parents=True, exist_ok=True)
 	os.environ["FACEFUSION_TRT_CACHE_PATH"] = str(TRT_CACHE_ROOT)
+	os.environ["FACEFUSION_DYNBATCH_ONNX_CACHE_PATH"] = str(DYNBATCH_ONNX_CACHE_ROOT)
+	os.environ["FACEFUSION_TRT_DYNBATCH_CACHE_PATH"] = str(TRT_DYNBATCH_CACHE_ROOT)
 
 
 def _readme_benchmark_args() -> list[str]:
@@ -420,8 +429,9 @@ def ab_repeated_benchmark() -> str:
 	if not providers:
 		raise ValueError("FACEFUSION_BENCHMARK_PROVIDERS must include cuda and/or tensorrt")
 
+	opt_dynbatch = os.environ.get("FACEFUSION_DYNBATCH", "0")
 	gpu_name = torch.cuda.get_device_name(0)
-	print(f"=== REPEATED ALTERNATING A/B: GPU={GPU_TYPE} ({gpu_name}), CPU={CPU_COUNT}, repeats={repeats}, providers={providers} ===", flush=True)
+	print(f"=== REPEATED ALTERNATING A/B: GPU={GPU_TYPE} ({gpu_name}), CPU={CPU_COUNT}, repeats={repeats}, opt_dynbatch={opt_dynbatch} (B={DYNBATCH_SIZE}), providers={providers} ===", flush=True)
 
 	row_re = re.compile(
 		r"\|\s*\.assets/examples/target-240p\.mp4\s*\|\s*5\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|"
@@ -431,29 +441,39 @@ def ab_repeated_benchmark() -> str:
 		p: {"0": [], "1": []} for p in providers
 	}
 
-	for provider in providers:
-		for trial in range(repeats):
-			order = (("BASELINE", "0"), ("OPTIMIZED", "1")) if trial % 2 == 0 else (("OPTIMIZED", "1"), ("BASELINE", "0"))
-			for label, host_opt in order:
-				cmd = [
-					sys.executable,
-					"facefusion.py",
-					"benchmark",
-					"--execution-providers",
-					provider,
-					*common_args,
-				]
-				env = {**os.environ, "OMP_NUM_THREADS": "1", "FACEFUSION_HOST_OPT": host_opt}
-				res = subprocess.run(cmd, cwd=APP_ROOT, check=False, capture_output=True, text=True, env=env, timeout=30 * 60)
-				if res.returncode != 0:
-					print(res.stdout[-2000:], res.stderr[-2000:], flush=True)
-					raise RuntimeError(f"Trial {trial+1} {label} {provider} failed with exit code {res.returncode}")
-				m = row_re.search(res.stdout + "\n" + res.stderr)
-				if not m:
-					raise RuntimeError(f"Could not parse benchmark row for trial {trial+1} {label} {provider}")
-				avg_s, _, _, fps = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
-				data[provider][host_opt].append((avg_s, fps))
-				print(f"[{provider}] trial={trial+1}/{repeats} {label:9s} -> avg={avg_s:.2f}s, fps={fps:.2f}", flush=True)
+	try:
+		for provider in providers:
+			for trial in range(repeats):
+				order = (("BASELINE", "0"), ("OPTIMIZED", "1")) if trial % 2 == 0 else (("OPTIMIZED", "1"), ("BASELINE", "0"))
+				for label, host_opt in order:
+					cmd = [
+						sys.executable,
+						"facefusion.py",
+						"benchmark",
+						"--execution-providers",
+						provider,
+						*common_args,
+					]
+					dyn_flag = opt_dynbatch if host_opt == "1" else "0"
+					env = {
+						**os.environ,
+						"OMP_NUM_THREADS": "1",
+						"FACEFUSION_HOST_OPT": host_opt,
+						"FACEFUSION_DYNBATCH": dyn_flag,
+					}
+					res = subprocess.run(cmd, cwd=APP_ROOT, check=False, capture_output=True, text=True, env=env, timeout=60 * 60)
+					if res.returncode != 0:
+						print(res.stdout[-2000:], res.stderr[-2000:], flush=True)
+						raise RuntimeError(f"Trial {trial+1} {label} {provider} failed with exit code {res.returncode}")
+					m = row_re.search(res.stdout + "\n" + res.stderr)
+					if not m:
+						raise RuntimeError(f"Could not parse benchmark row for trial {trial+1} {label} {provider}")
+					avg_s, _, _, fps = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+					data[provider][host_opt].append((avg_s, fps))
+					print(f"[{provider}] trial={trial+1}/{repeats} {label:9s} (dyn={dyn_flag}) -> avg={avg_s:.2f}s, fps={fps:.2f}", flush=True)
+	finally:
+		if opt_dynbatch in ("1", "true", "True"):
+			MODEL_VOLUME.commit()
 
 	summary_lines = [f"\n=== SUMMARY ({GPU_TYPE}, CPU={CPU_COUNT}, {repeats} paired 5-cycle trials) ==="]
 	for provider in providers:
@@ -784,13 +804,20 @@ def visual_quality_check() -> str:
 	]
 
 	outputs: dict[str, Path] = {}
-	for label, provider, fp16_flag in (
-		("cuda_fp32_ref", "cuda", "0"),
-		("cuda_fp16_opt", "cuda", "1"),
-		("tensorrt_opt", "tensorrt", "1"),
+	for label, provider, host_opt, dynbatch in (
+		("cuda_fp32_ref", "cuda", "0", "0"),
+		("tensorrt_b1_opt", "tensorrt", "1", "0"),
+		("tensorrt_dynbatch_b4", "tensorrt", "1", "1"),
 	):
 		out_path = run_dir / f"{label}.mp4"
-		env = {**os.environ, "OMP_NUM_THREADS": "1", "FACEFUSION_CUDA_FP16": fp16_flag}
+		env = {
+			**os.environ,
+			"OMP_NUM_THREADS": "1",
+			"FACEFUSION_HOST_OPT": host_opt,
+			"FACEFUSION_DYNBATCH": dynbatch,
+			"FACEFUSION_DYNBATCH_SIZE": "4",
+			"FACEFUSION_TRT_DYNBATCH_CACHE_PATH": str(ASSETS_ROOT / "trt-dynbatch-cache-b4"),
+		}
 		cmd = [
 			sys.executable, "facefusion.py", "headless-run",
 			"--execution-providers", provider,
@@ -838,7 +865,7 @@ def visual_quality_check() -> str:
 
 	ref_frames = _read_frames(outputs["cuda_fp32_ref"])
 	lines = [f"ref_frames={len(ref_frames)}"]
-	for label in ("cuda_fp16_opt", "tensorrt_opt"):
+	for label in ("tensorrt_b1_opt", "tensorrt_dynbatch_b4"):
 		cand_frames = _read_frames(outputs[label])
 		psnr, ssim, mae = _compare(ref_frames, cand_frames)
 		lines.append(f"{label} vs cuda_fp32_ref: frames={len(cand_frames)}, PSNR={psnr:.2f} dB, SSIM={ssim:.5f} ({ssim*100:.2f}%), MAE={mae:.3f}")

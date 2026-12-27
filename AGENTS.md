@@ -282,7 +282,21 @@ Verified T4 first-build baseline results on the same workload (unmodified commit
 | CUDA | 5.53 s | 5.51 s | 5.57 s | 48.83 |
 | TensorRT | 3.00 s | 2.94 s | 3.15 s | 90.01 |
 
-Verified **10-trial alternating same-container A/B results on A100-40GB**
+Verified **Tier 2 (dynamic-batch `hyperswap_1c_256.onnx` + opt-level-5 TRT FP16 + 3-stage overlapped pipeline) alternating same-container A/B results** (`modal_app.py::ab_repeated_benchmark`, `cpu=2`, 5 alternating `B→O`/`O→B` pairs = 25 baseline + 25 optimized cycles per App, baseline = `kan06avni/facefusion` `5659164e`):
+
+| GPU | Provider | Batch | Modal App ID | Baseline (`B=1`) | Tier 2 Optimized | True Paired Speedup Mean (Median) | Range | Win Rate |
+| --- | --- | ---: | --- | --- | --- | ---: | --- | ---: |
+| **T4** | **TensorRT** | **B=4** | `ap-8rNGaDICDJLxjO7f693rmv` | 2.452 s (2.450 s med) / 110.20 FPS | **1.890 s (1.890 s med) / 142.93 FPS** | **1.297× (1.297×)** | 1.286×–1.308× | **5/5** |
+| T4 | TensorRT | B=8 | `ap-Fd6QM0SLStUfJCET255eE2` | 3.042 s (3.030 s med) / 88.77 FPS | 2.644 s (2.610 s med) / 102.26 FPS | **1.152× (1.176×)** | 1.086×–1.226× | **5/5** |
+| **T4** | **CUDA** | **B=8** | `ap-ffNzUn3MRFftZZpa8CYnAd` | 6.284 s (6.280 s med) / 42.97 FPS | **5.608 s (5.450 s med) / 48.30 FPS** | **1.124× (1.149×)** | 1.014×–1.156× | **5/5** |
+| **L4** | **TensorRT** | **B=8** | `ap-bB5jhXOOLsLsglbYlO6L6l` | 1.820 s (1.820 s med) / 148.41 FPS | **1.548 s (1.540 s med) / 174.51 FPS** | **1.176× (1.186×)** | 1.143×–1.194× | **5/5** |
+| **A100-40GB** | **TensorRT** | **B=8** | `ap-TlhJk3U1Fzvr4WLk7MRasM` | 1.206 s (1.190 s med) / 223.71 FPS | **0.830 s (0.820 s med) / 325.58 FPS** | **1.457× (1.426×)** | 1.362×–1.549× | **5/5** |
+
+Visual quality (`modal_app.py::visual_quality_check`, `ap-fbWOYEmIAcWIRypOqb10hB`):
+- `tensorrt_dynbatch_b4` vs unmodified `cuda_fp32_ref` across all 270 frames: **53.20 dB PSNR, 0.99718 SSIM (99.72%), 0.191 MAE** (higher fidelity than `tensorrt_b1_opt` at 53.13 dB / 99.71%).
+- Production defaults in `facefusion/inference_manager.py` and `facefusion/core.py`: `FACEFUSION_DYNBATCH=1` enabled by default for `TensorrtExecutionProvider` (`B=4` auto-selected on `sm75` T4, `B=8` on `sm80+` A100/L4), and disabled by default for `CUDAExecutionProvider` (opt-in via `FACEFUSION_DYNBATCH_CUDA=1` for T4 CUDA) to avoid cuDNN dynamic-batch regression on A100 CUDA (`0.392×` in `ap-TlhJk3U1Fzvr4WLk7MRasM`).
+
+Verified **Tier 1 (host-only, `B=1`) 10-trial alternating same-container A/B results on A100-40GB**
 (`modal_app.py::ab_repeated_benchmark`, `cpu=2`, 2 independent containers
 `ap-dj3FGAbYrl1AnI74qOdkFE` and `ap-gK6bGVLhznxB0aq9apaBka`, 5 alternating
 `B→O`/`O→B` pairs each = **50 baseline cycles + 50 optimized cycles** per
@@ -487,6 +501,7 @@ Primary files:
 - `facefusion/benchmarker.py` — captures the first measured cycle after warmup
 - `modal_app.py` — T4-only detached profiling entry points and artifact Volume
 - `tests/test_execution.py` — decimal-safe NVIDIA telemetry parser tests
+- `facefusion/onnx_dynbatch.py` — lossless dynamic-batch ONNX rewriter (patches 43 `Reshape` shape constants and batch dim 0 in `hyperswap_1c_256.onnx`, `mean_abs_diff = 3.62e-07`)
 - `facefusion/face_masker.py` — LRU-cached static read-only `float32` box mask
 - `facefusion/face_helper.py` — `float32` `paste_back` alpha blending
 - `facefusion/inference_manager.py` — thread-safe inference pool initialization lock

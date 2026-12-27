@@ -156,7 +156,19 @@ All speedup measurements compare **baseline = `kan06avni/facefusion`
 exact same physical GPU container (`FACEFUSION_HOST_OPT=0` vs `1`, reusing
 prebuilt `sm75`/`sm89`/`sm80` TRT caches read-only).
 
-### 10-trial alternating A/B on A100-40GB (`modal_app.py::ab_repeated_benchmark`, `cpu=2`)
+### Tier 2 dynamic-batch + 3-stage pipeline alternating A/B (`modal_app.py::ab_repeated_benchmark`, `cpu=2`, 5 alternating pairs = 25+25 cycles)
+
+| GPU | Provider | Batch | Modal App ID | Baseline (`B=1`) | Tier 2 Optimized | True Paired Speedup Mean (Median) | Win Rate |
+| --- | --- | ---: | --- | --- | --- | ---: | ---: |
+| **T4** | **TensorRT** | **B=4** | `ap-8rNGaDICDJLxjO7f693rmv` | 2.452 s / 110.20 FPS | **1.890 s / 142.93 FPS** | **1.297× (1.297×)** | 5 / 5 |
+| T4 | TensorRT | B=8 | `ap-Fd6QM0SLStUfJCET255eE2` | 3.042 s / 88.77 FPS | 2.644 s / 102.26 FPS | **1.152× (1.176×)** | 5 / 5 |
+| **T4** | **CUDA** | **B=8** | `ap-ffNzUn3MRFftZZpa8CYnAd` | 6.284 s / 42.97 FPS | **5.608 s / 48.30 FPS** | **1.124× (1.149×)** | 5 / 5 |
+| **L4** | **TensorRT** | **B=8** | `ap-bB5jhXOOLsLsglbYlO6L6l` | 1.820 s / 148.41 FPS | **1.548 s / 174.51 FPS** | **1.176× (1.186×)** | 5 / 5 |
+| **A100-40GB** | **TensorRT** | **B=8** | `ap-TlhJk3U1Fzvr4WLk7MRasM` | 1.206 s / 223.71 FPS | **0.830 s / 325.58 FPS** | **1.457× (1.426×)** | 5 / 5 |
+
+Visual quality (`ap-fbWOYEmIAcWIRypOqb10hB`): `tensorrt_dynbatch_b4` vs unmodified `cuda_fp32_ref` across all 270 frames = **99.72% SSIM (53.20 dB PSNR, 0.191 MAE)**.
+
+### Tier 1 (host-only, `B=1`) 10-trial alternating A/B on A100-40GB (`modal_app.py::ab_repeated_benchmark`, `cpu=2`)
 
 Combined across two independent A100-40GB containers (`ap-dj3FGAbYrl1AnI74qOdkFE`
 and `ap-gK6bGVLhznxB0aq9apaBka`, 5 alternating `B→O`/`O→B` pairs each =

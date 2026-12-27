@@ -1,9 +1,12 @@
 import inspect
 import itertools
+import os
+import queue
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from functools import lru_cache
@@ -727,6 +730,106 @@ def _build_stream_generator_ffmpeg(target_path : str, temp_video_resolution : Tu
 	return iterator(), cleanup
 
 
+def _run_pipelined_dynbatch_loop(
+	frame_iterator : Iterator[Tuple[int, numpy.ndarray]],
+	cleanup : Callable[[], None],
+	writer : subprocess.Popen[bytes],
+	frame_total : int,
+	providers : List[str],
+	batch_size : int,
+	reference_vision_frame : numpy.ndarray,
+	source_vision_frames : List[numpy.ndarray],
+) -> int:
+	"""True 3-stage overlapped pipeline: CPU prep (batch k+1) || GPU TRT/CUDA (batch k) || CPU paste+encode (batch k-1)."""
+	face_swapper_module = get_processors_modules(state_manager.get_item('processors'))[0]
+	# Initialize inference session on main thread before spawning workers
+	face_swapper_module.get_inference_pool()
+
+	gpu_queue : queue.Queue[Optional[Tuple[List[numpy.ndarray], list, Optional[numpy.ndarray], Optional[numpy.ndarray]]]] = queue.Queue(maxsize = 2)
+	post_queue : queue.Queue[Optional[Tuple[List[numpy.ndarray], list, Optional[numpy.ndarray]]]] = queue.Queue(maxsize = 2)
+	errors : List[BaseException] = []
+	processed_count = [ 0 ]
+
+	def _prep_worker() -> None:
+		try:
+			batch_frames : List[numpy.ndarray] = []
+			for _, frame_ndarray in frame_iterator:
+				if is_process_stopping() or errors:
+					break
+				batch_frames.append(frame_ndarray)
+				if len(batch_frames) >= batch_size:
+					item = face_swapper_module.prepare_frames_batch(
+						batch_frames,
+						reference_vision_frame,
+						source_vision_frames,
+					)
+					gpu_queue.put(item)
+					batch_frames = []
+			if batch_frames and not is_process_stopping() and not errors:
+				item = face_swapper_module.prepare_frames_batch(
+					batch_frames,
+					reference_vision_frame,
+					source_vision_frames,
+				)
+				gpu_queue.put(item)
+		except BaseException as exc:
+			errors.append(exc)
+		finally:
+			gpu_queue.put(None)
+
+	def _post_worker(progress : tqdm) -> None:
+		try:
+			while True:
+				item = post_queue.get()
+				if item is None:
+					break
+				out_frames, meta_list, swapped_batch = item
+				if swapped_batch is not None and meta_list:
+					out_frames = face_swapper_module.postprocess_frames_batch(out_frames, meta_list, swapped_batch)
+				for frame_data in out_frames:
+					with profiler.stage('encode'):
+						if frame_data.dtype != numpy.uint8:
+							frame_data = frame_data.clip(0, 255).astype(numpy.uint8)
+						if writer.stdin:
+							writer.stdin.write(frame_data.tobytes())
+						progress.update()
+						processed_count[0] += 1
+		except BaseException as exc:
+			errors.append(exc)
+
+	try:
+		with tqdm(total = frame_total, desc = wording.get('processing'), unit = 'frame', ascii = ' =', disable = state_manager.get_item('log_level') in [ 'warn', 'error' ]) as progress:
+			progress.set_postfix(execution_providers = providers)
+			prep_thread = threading.Thread(target = _prep_worker, daemon = True)
+			post_thread = threading.Thread(target = _post_worker, args = (progress,), daemon = True)
+			prep_thread.start()
+			post_thread.start()
+			try:
+				while True:
+					item = gpu_queue.get()
+					if item is None:
+						break
+					if is_process_stopping() or errors:
+						continue
+					out_frames, meta_list, source_batch, target_batch = item
+					swapped_batch : Optional[numpy.ndarray] = None
+					if source_batch is not None and target_batch is not None:
+						swapped_batch = face_swapper_module.infer_frames_batch(source_batch, target_batch, max_batch = batch_size)
+					post_queue.put((out_frames, meta_list, swapped_batch))
+			except BaseException as exc:
+				errors.append(exc)
+			finally:
+				post_queue.put(None)
+				prep_thread.join()
+				post_thread.join()
+				if errors:
+					raise errors[0]
+	finally:
+		cleanup()
+
+	return processed_count[0]
+
+
 def _run_streaming_loop(
 	frame_iterator : Iterator[Tuple[int, numpy.ndarray]],
 	cleanup : Callable[[], None],
@@ -739,6 +842,28 @@ def _run_streaming_loop(
 	source_audio_path : Optional[str],
 	temp_video_fps : float
 ) -> int:
+	processors = state_manager.get_item('processors') or []
+	lower_providers = [ str(p).lower() for p in (providers or []) ]
+	allow_cuda_dyn = os.environ.get('FACEFUSION_DYNBATCH_CUDA', '0') in ('1', 'true', 'True')
+	provider_ok = ('tensorrt' in lower_providers) or (allow_cuda_dyn and 'cuda' in lower_providers)
+	use_dynbatch = os.environ.get('FACEFUSION_DYNBATCH', '1') not in ('0', 'false', 'False')
+	if use_dynbatch and provider_ok and processors == [ 'face_swapper' ]:
+		model_name = (state_manager.get_item('face_swapper_model') or '').lower()
+		pixel_boost = state_manager.get_item('face_swapper_pixel_boost') or '256x256'
+		if 'hyperswap' in model_name and pixel_boost == '256x256':
+			from facefusion.inference_manager import resolve_dynbatch_size
+			batch_size = resolve_dynbatch_size()
+			return _run_pipelined_dynbatch_loop(
+				frame_iterator,
+				cleanup,
+				writer,
+				frame_total,
+				providers,
+				batch_size,
+				reference_vision_frame,
+				source_vision_frames,
+			)
+
 	processed = 0
 	inflight : Deque[Tuple[int, Future[numpy.ndarray]]] = deque()
 
