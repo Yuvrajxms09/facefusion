@@ -235,8 +235,10 @@ embedding in `forward_swap_face`, and thread-safe inference pool locking) with
 - **Post-optimization PyTorch Profiler** (`t4-tensorrt-pytorch-20261227T134816Z-851270ee`, App `ap-Dav90utVCkcq0muNq3CPi3`):
   - `crop_preprocessing`: **2,220.82 ms -> 1,046.61 ms (-52.9%)**
   - `face_tracking`: **540 calls (34.46 ms) -> 270 calls (22.02 ms) (-50% calls, -36.1% time)**
-- **Clean 5-cycle T4 TensorRT benchmark** (`ap-dqalMDOzNBMW00dZxShVoZ`):
-  - **2.44 s average / 110.77 FPS** (fastest 2.43 s, slowest 2.44 s) — **1.231× speedup** over 3.00 s / 90.01 FPS, exceeding the **1.2× stretch target (108.01 FPS)**.
+- **Clean 5-cycle same-container A/B benchmarks** (`modal_app.py::ab_benchmark`, `FACEFUSION_HOST_OPT=0` vs `1` on the exact same physical GPU container, reusing prebuilt TRT caches):
+  - **T4** (`cpu=1`: `2.43 s -> 2.42 s`, **1.002×**; `cpu=2`: `2.64 s -> 2.60 s`, **1.014×** — GPU-bound by `2.285 s` merged T4 kernels; the earlier `3.00 s -> 2.44 s` delta was a first-build vs warm-cache-reuse artifact)
+  - **L4** (`cpu=1`: `1.69 s -> 1.65 s`, **1.022×**; `cpu=2`: `1.85 s -> 1.81 s`, **1.026×** — mostly GPU-bound)
+  - **A100-40GB** (`cpu=1`: `1.44 s -> 1.13 s`, **1.274×**; `cpu=2`: `1.42 s -> 1.10 s`, **1.287×**, reaching **245.34 FPS** — host CPU-bound, so host optimizations deliver a true ~1.28× speedup)
 - **Visual quality** (`ap-lGAa0CMOqfSkTbjn8L3ERf`, `ap-5BTxdaIJ9hEqgaAzB7UlZ4`):
   - `tensorrt_opt` vs `cuda_fp32_ref` across 270 frames: **53.09–53.14 dB PSNR, 99.71% SSIM, 0.194–0.197 MAE**.
 

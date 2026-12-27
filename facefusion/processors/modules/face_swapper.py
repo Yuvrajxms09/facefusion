@@ -47,6 +47,7 @@ _GPU_MODEL_STATS: Dict[Tuple[float, ...], Any] = {}
 _CPU_MODEL_STATS: Dict[Tuple[float, ...], Any] = {}
 _SOURCE_KEY_CACHE: Dict[Tuple[Any, ...], str] = {}
 _SUPPORTS_BATCH_CACHE: Dict[int, bool] = {}
+_HOST_OPT_ENABLED = os.environ.get('FACEFUSION_HOST_OPT', '1') not in ('0', 'false', 'False')
 
 # Dynamic strategy heuristic for CPU/CoreML
 _HEURISTIC_FRAMES_TO_OBSERVE = 12
@@ -655,6 +656,15 @@ def _build_source_key() -> str:
 	"""Create a stable key for current source(s) and model to cache face/embedding."""
 	source_paths = tuple(state_manager.get_item('source_paths') or ())
 	model_name = get_model_name()
+	if not _HOST_OPT_ENABLED:
+		parts : List[str] = [model_name]
+		for p in source_paths:
+			try:
+				with open(p, 'rb') as f:
+					parts.append(create_hash(f.read()))
+			except Exception:
+				parts.append(p)
+		return '|'.join(parts)
 	stat_sig = [ model_name ]
 	for p in source_paths:
 		try:
@@ -820,7 +830,7 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 
 	# The common single-face / no-tiling case gains nothing from the batch path and
 	# pays extra tracking/sorting/setup cost, so dispatch directly before batch prep.
-	if len(target_faces) == 1 and pixel_boost_total <= 1:
+	if _HOST_OPT_ENABLED and len(target_faces) == 1 and pixel_boost_total <= 1:
 		tface = target_faces[0]
 		if target_vision_frame.shape[:2] != temp_vision_frame.shape[:2]:
 			tface = scale_face(tface, target_vision_frame, temp_vision_frame)
@@ -871,6 +881,9 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 		track_tokens : Dict[int, Optional[str]] = {}
 		for new_index, (_, _, track_id) in enumerate(face_track_pairs):
 			track_tokens[new_index] = str(track_id) if track_id is not None else None
+
+	if len(scaled_faces) == 1 and pixel_boost_total <= 1:
+		return swap_face(source_face, scaled_faces[0], temp_vision_frame)
 
 	for face_index, tface in enumerate(scaled_faces):
 		with profiler.stage('crop_preprocessing'):
@@ -1162,8 +1175,11 @@ def forward_swap_face(source_face : Face, target_face : Face, crop_vision_frame 
 			if model_type in [ 'blendswap', 'uniface' ]:
 				face_swapper_inputs[face_swapper_input.name] = prepare_source_frame(source_face)
 			else:
-				source_embedding = _get_cached_source_embedding(source_face)
-				if source_embedding is None:
+				if _HOST_OPT_ENABLED:
+					source_embedding = _get_cached_source_embedding(source_face)
+					if source_embedding is None:
+						source_embedding = prepare_source_embedding(source_face)
+				else:
 					source_embedding = prepare_source_embedding(source_face)
 				source_embedding = balance_source_embedding(source_embedding, target_face.embedding)
 				face_swapper_inputs[face_swapper_input.name] = source_embedding
@@ -1256,6 +1272,12 @@ def prepare_crop_frame(crop_vision_frame : VisionFrame) -> VisionFrame:
 	model_options = get_model_options()
 	model_mean = model_options.get('mean')
 	model_std = model_options.get('standard_deviation')
+	if not _HOST_OPT_ENABLED:
+		crop_vision_frame = crop_vision_frame[:, :, ::-1] / 255.0
+		crop_vision_frame = (crop_vision_frame - model_mean) / model_std
+		crop_vision_frame = crop_vision_frame.transpose(2, 0, 1)
+		crop_vision_frame = numpy.expand_dims(crop_vision_frame, axis = 0).astype(numpy.float32)
+		return crop_vision_frame
 	if model_std[0] == model_std[1] == model_std[2]:
 		mean_bgr = (model_mean[2] * 255.0, model_mean[1] * 255.0, model_mean[0] * 255.0)
 		return cv2.dnn.blobFromImage(
@@ -1275,6 +1297,15 @@ def prepare_crop_frame(crop_vision_frame : VisionFrame) -> VisionFrame:
 def normalize_crop_frame(crop_vision_frame : VisionFrame) -> VisionFrame:
 	model_options = get_model_options()
 	model_type = model_options.get('type')
+	if not _HOST_OPT_ENABLED:
+		model_mean = model_options.get('mean')
+		model_standard_deviation = model_options.get('standard_deviation')
+		crop_vision_frame = crop_vision_frame.transpose(1, 2, 0)
+		if model_type in [ 'ghost', 'hififace', 'hyperswap', 'uniface' ]:
+			crop_vision_frame = crop_vision_frame * model_standard_deviation + model_mean
+		crop_vision_frame = crop_vision_frame.clip(0, 1)
+		crop_vision_frame = crop_vision_frame[:, :, ::-1] * 255
+		return crop_vision_frame
 	mean_f32, std_f32, _, _ = _get_model_stats_cpu(model_options.get('mean'), model_options.get('standard_deviation'))
 
 	crop_f32 = crop_vision_frame.transpose(1, 2, 0)

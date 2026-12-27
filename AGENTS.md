@@ -264,34 +264,41 @@ T4 result is the closest measured match to the README, so do not switch
 benchmark GPUs or spend time inferring the README hardware unless the user
 explicitly asks for provenance research.
 
-Verified T4 baseline results on the same workload (unmodified commit `5659164e`):
+Verified T4 first-build baseline results on the same workload (unmodified commit `5659164e`, recorded immediately after initial TRT engine build):
 
 | Provider | Average | Fastest | Slowest | Relative FPS |
 | --- | ---: | ---: | ---: | ---: |
 | CUDA | 5.53 s | 5.51 s | 5.57 s | 48.83 |
 | TensorRT | 3.00 s | 2.94 s | 3.15 s | 90.01 |
 
-Verified T4 post-optimization results (clean 5-cycle warm run `ap-dqalMDOzNBMW00dZxShVoZ`, zero TRT cache rebuild):
+Verified **same-container warm cache-reuse A/B results** (`modal_app.py::ab_benchmark`, TensorRT, 240p, 5 warm cycles, `FACEFUSION_HOST_OPT=0` vs `1` back-to-back on the exact same physical GPU container):
 
-| Provider | Average | Fastest | Slowest | Relative FPS | Speedup vs T4 Baseline | Visual Quality (SSIM vs FP32 CUDA) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| CUDA | 5.48 s | 5.47 s | 5.49 s | 49.30 | 1.010× (stopped) | 100.00% |
-| **TensorRT** | **2.44 s** | **2.43 s** | **2.44 s** | **110.77** | **1.231× (exceeded 1.2× stretch)** | **99.71% (53.09 dB PSNR)** |
+| GPU | CPU | Modal App ID | Baseline (`HOST_OPT=0`) | Optimized (`HOST_OPT=1`) | True Speedup |
+| --- | ---: | --- | --- | --- | ---: |
+| T4 | 1 | `ap-b0vVX81xX2RPpCEJbmgEfn` | 2.43 s / 111.12 FPS | 2.42 s / 111.36 FPS | **1.002×** (GPU-bound) |
+| T4 | 2 | `ap-Wz7Eun2QGf5s94srQ6K49g` | 2.64 s / 102.36 FPS | 2.60 s / 103.75 FPS | **1.014×** (GPU-bound) |
+| L4 | 1 | `ap-rtVM9n03uTkHizTHSYwrco` | 1.69 s / 159.81 FPS | 1.65 s / 163.27 FPS | **1.022×** (GPU-bound) |
+| L4 | 2 | `ap-62cYfUxfdCkAc6ks1V7TdW` | 1.85 s / 145.79 FPS | 1.81 s / 149.52 FPS | **1.026×** (GPU-bound) |
+| A100-40GB | 1 | `ap-FvjjnKVdYPcqiVdcDqYlPr` | 1.44 s / 187.48 FPS | 1.13 s / 238.78 FPS | **1.274×** (CPU-bound) |
+| A100-40GB | 2 | `ap-sELtiCAY3rNeePeWToJkWW` | 1.42 s / 190.66 FPS | 1.10 s / 245.34 FPS | **1.287×** (CPU-bound) |
 
-TensorRT has met and exceeded both the 1.1× target (`>= 99.01 FPS`) and the
-1.2× stretch target (`>= 108.01 FPS`) across three independent clean detached
-T4 runs (`ap-SK0OaxR1AMzx0UUXVoJUTd`: 2.47 s / 109.44 FPS;
-`ap-79o0nVhKMAnKk0HLrAosLR`: 2.46 s / 109.82 FPS;
-`ap-dqalMDOzNBMW00dZxShVoZ`: 2.44 s / 110.77 FPS). CUDA EP reached a documented
-stop decision at ~5.48 s / 49.30 FPS due to unfused per-op NCHW GPU kernels on
-T4; see `docs/t4-optimization-stop-report.md`.
+Important scientific correction: comparing a warm cache-reuse T4 run (`2.44 s`)
+against the first-build T4 baseline (`3.00 s`) produced an apparent `1.231×`
+speedup that was actually a first-build vs cache-reuse artifact. On a warm
+cache-reuse T4 container, unmodified baseline is already `2.43–2.64 s` against
+a `2.285 s` merged GPU kernel floor, so host optimizations yield only
+`1.002×–1.014×` on T4 (and `1.022×–1.026×` on L4), while delivering a true
+`1.274×–1.287×` speedup on A100-40GB where GPU time is shorter than host time.
+Both T4 TensorRT (host-only) and T4 CUDA EP reached formal stop decisions; see
+`docs/t4-optimization-stop-report.md`. Visual quality is **99.71% SSIM
+(53.09 dB PSNR)** vs FP32 CUDA reference (`ap-lGAa0CMOqfSkTbjn8L3ERf`).
 
 Reference pass/fail thresholds derived from the original T4 baseline:
 
-| Provider | Original T4 baseline | 1.1x target | 1.2x target | Current T4 status |
-| --- | --- | --- | --- | --- |
-| CUDA | 5.53 s / 48.83 FPS | <= 5.03 s / >= 53.71 FPS | <= 4.61 s / >= 58.60 FPS | 5.48 s / 49.30 FPS (stopped) |
-| TensorRT | 3.00 s / 90.01 FPS | <= 2.73 s / >= 99.01 FPS | <= 2.50 s / >= 108.01 FPS | **2.44 s / 110.77 FPS (PASS 1.2×)** |
+| Provider | Original T4 first-build baseline | Warm cache-reuse T4 baseline | Current T4 status |
+| --- | --- | --- | --- |
+| CUDA | 5.53 s / 48.83 FPS | 5.48–5.54 s / 48.74–49.30 FPS | 1.010× (stopped) |
+| TensorRT | 3.00 s / 90.01 FPS | 2.43–2.64 s / 102.36–111.12 FPS | 1.002–1.014× true A/B (stopped on T4; 1.274–1.287× on A100) |
 
 Use the same latency/FPS metric and five-cycle workload for every comparison.
 Do not count profiler-overhead runs as speedup evidence.

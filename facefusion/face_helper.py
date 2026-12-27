@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -141,12 +142,24 @@ def warp_face_by_translation(temp_vision_frame : VisionFrame, translation : Tran
 	return crop_vision_frame, affine_matrix
 
 
+_HOST_OPT_ENABLED = os.environ.get('FACEFUSION_HOST_OPT', '1') not in ('0', 'false', 'False')
+
+
 def paste_back(temp_vision_frame : VisionFrame, crop_vision_frame : VisionFrame, crop_mask : Mask, affine_matrix : Matrix, track_token : Optional[object] = None, copy_frame : bool = True) -> VisionFrame:
 	with profiler.stage('compositor_temporal'):
 		paste_bounding_box, paste_matrix = calculate_paste_area(temp_vision_frame, crop_vision_frame, affine_matrix)
 		x1, y1, x2, y2 = paste_bounding_box
 		paste_width = x2 - x1
 		paste_height = y2 - y1
+		if not _HOST_OPT_ENABLED:
+			inverse_mask = cv2.warpAffine(crop_mask, paste_matrix, (paste_width, paste_height)).clip(0, 1)
+			inverse_mask = numpy.expand_dims(inverse_mask, axis = -1)
+			inverse_vision_frame = cv2.warpAffine(crop_vision_frame, paste_matrix, (paste_width, paste_height), borderMode = cv2.BORDER_REPLICATE)
+			temp_vision_frame = temp_vision_frame.copy()
+			paste_vision_frame = temp_vision_frame[y1:y2, x1:x2]
+			paste_vision_frame = paste_vision_frame * (1 - inverse_mask) + inverse_vision_frame * inverse_mask
+			temp_vision_frame[y1:y2, x1:x2] = paste_vision_frame.astype(temp_vision_frame.dtype)
+			return temp_vision_frame
 		if paste_width <= 0 or paste_height <= 0:
 			return temp_vision_frame.copy() if copy_frame else temp_vision_frame
 		inverse_mask = cv2.warpAffine(crop_mask, paste_matrix, (paste_width, paste_height))

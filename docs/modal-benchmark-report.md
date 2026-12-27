@@ -156,19 +156,27 @@ optional OFA path were not verified as enabled, and the custom TensorRT wrapper
 was not instrumented separately from the confirmed ONNX Runtime TensorRT
 provider.
 
-## Post-optimization T4 results (2026-12-27)
+## Post-optimization same-container A/B results (2026-12-27)
 
-Using the exact same README 240p five-cycle warm workload on Modal T4 and
-reusing the existing `/root/facefusion/.assets/trt-cache` `sm75` engine cache
-with **zero rebuild**:
+An initial cross-run T4 comparison (`3.00 s -> 2.44 s`) was confounded by
+comparing a warm cache-reuse run against the original first-build T4 baseline.
+To get an exact apples-to-apples measurement, we ran same-container A/B
+benchmarks (`modal_app.py::ab_benchmark`) executing unmodified upstream code
+(`FACEFUSION_HOST_OPT=0`) and our host optimizations (`FACEFUSION_HOST_OPT=1`)
+back-to-back on the exact same physical GPU container (TensorRT, 240p, 5 warm
+cycles, reusing prebuilt `sm75`/`sm89`/`sm80` TRT caches read-only):
 
-| Provider | Baseline T4 | Optimized T4 (`ap-dqalMDOzNBMW00dZxShVoZ`) | Speedup | Visual Quality (SSIM vs FP32 CUDA) |
-| --- | --- | --- | ---: | ---: |
-| CUDA | 5.53 s / 48.83 FPS | 5.48 s / 49.30 FPS (5.47–5.49 s) | 1.010× | 100.00% |
-| **TensorRT** | 3.00 s / 90.01 FPS | **2.44 s / 110.77 FPS** (2.43–2.44 s) | **1.231×** | **99.71% (53.09 dB PSNR)** |
+| GPU | CPU | Modal App ID | Baseline (`HOST_OPT=0`) | Optimized (`HOST_OPT=1`) | True Speedup |
+| --- | ---: | --- | --- | --- | ---: |
+| T4 | 1 | `ap-b0vVX81xX2RPpCEJbmgEfn` | 2.43 s / 111.12 FPS | 2.42 s / 111.36 FPS | **1.002×** |
+| T4 | 2 | `ap-Wz7Eun2QGf5s94srQ6K49g` | 2.64 s / 102.36 FPS | 2.60 s / 103.75 FPS | **1.014×** |
+| L4 | 1 | `ap-rtVM9n03uTkHizTHSYwrco` | 1.69 s / 159.81 FPS | 1.65 s / 163.27 FPS | **1.022×** |
+| L4 | 2 | `ap-62cYfUxfdCkAc6ks1V7TdW` | 1.85 s / 145.79 FPS | 1.81 s / 149.52 FPS | **1.026×** |
+| **A100-40GB** | **1** | `ap-FvjjnKVdYPcqiVdcDqYlPr` | 1.44 s / 187.48 FPS | **1.13 s / 238.78 FPS** | **1.274×** |
+| **A100-40GB** | **2** | `ap-sELtiCAY3rNeePeWToJkWW` | 1.42 s / 190.66 FPS | **1.10 s / 245.34 FPS** | **1.287×** |
 
-TensorRT exceeded both the 1.1× target (99.01 FPS) and the 1.2× stretch target
-(108.01 FPS) with 99.71% visual quality. Full optimization details, profiler
-before/after comparisons, and stop decisions for CUDA EP and native
-`tensorrt_runner` experiments are documented in
+Visual quality (`modal_app.py::visual_quality_check`, `ap-lGAa0CMOqfSkTbjn8L3ERf`):
+`tensorrt_opt` vs `cuda_fp32_ref` across all 270 frames = **99.71% SSIM (53.09 dB PSNR, 0.197 MAE)**.
+
+Full Amdahl's Law analysis and formal stop decisions are in
 [`docs/t4-optimization-stop-report.md`](t4-optimization-stop-report.md).

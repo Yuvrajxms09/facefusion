@@ -16,6 +16,7 @@ APP_NAME = f"facefusion-fast{os.environ.get('FACEFUSION_MODAL_APP_SUFFIX', '')}"
 VOLUME_NAME = "facefusion-fast-models"
 PROFILE_VOLUME_NAME = "facefusion-fast-profiles"
 GPU_TYPE = os.environ.get("FACEFUSION_MODAL_GPU", "A100-40GB")
+CPU_COUNT = float(os.environ.get("FACEFUSION_MODAL_CPU", "2"))
 BENCHMARK_PROVIDERS = os.environ.get("FACEFUSION_BENCHMARK_PROVIDERS", "cuda,tensorrt")
 SOURCE_COMMIT = "5659164e45ce855fb187ba3c1797b5b6af622b18"
 PORT = 7860
@@ -396,7 +397,53 @@ def sample_e2e_test() -> str:
 	image=IMAGE,
 	gpu=GPU_TYPE,
 	volumes={str(ASSETS_ROOT): MODEL_VOLUME},
-	cpu=2,
+	cpu=CPU_COUNT,
+	memory=4096,
+	timeout=3 * 60 * 60,
+)
+def ab_benchmark() -> str:
+	"""Run baseline (FACEFUSION_HOST_OPT=0) and optimized (FACEFUSION_HOST_OPT=1) back-to-back on the exact same GPU/CPU container."""
+	_ensure_persistent_paths()
+	os.chdir(APP_ROOT)
+	import torch
+
+	common_args = _readme_benchmark_args()
+	requested_providers = {
+		provider.strip().lower()
+		for provider in BENCHMARK_PROVIDERS.split(",")
+		if provider.strip()
+	}
+	providers = tuple(provider for provider in ("cuda", "tensorrt") if provider in requested_providers)
+	if not providers:
+		raise ValueError("FACEFUSION_BENCHMARK_PROVIDERS must include cuda and/or tensorrt")
+
+	gpu_name = torch.cuda.get_device_name(0)
+	print(f"=== A/B BENCHMARK: GPU={GPU_TYPE} ({gpu_name}), CPU={CPU_COUNT}, providers={providers} ===", flush=True)
+	results = []
+	for label, host_opt in (("BASELINE", "0"), ("OPTIMIZED", "1")):
+		for provider in providers:
+			print(f"\n>>> [{label}] GPU={GPU_TYPE} CPU={CPU_COUNT} provider={provider}", flush=True)
+			command = [
+				sys.executable,
+				"facefusion.py",
+				"benchmark",
+				"--execution-providers",
+				provider,
+				*common_args,
+			]
+			env = {**os.environ, "OMP_NUM_THREADS": "1", "FACEFUSION_HOST_OPT": host_opt}
+			res = subprocess.run(command, cwd=APP_ROOT, check=False, env=env, stdout=sys.stdout, stderr=sys.stderr, timeout=2 * 60 * 60)
+			if res.returncode != 0:
+				raise RuntimeError(f"A/B {label} {provider} failed with exit code {res.returncode}")
+			results.append(f"[{label}] {GPU_TYPE} cpu={CPU_COUNT} {provider}: ok")
+	return "\n".join(results)
+
+
+@app.function(
+	image=IMAGE,
+	gpu=GPU_TYPE,
+	volumes={str(ASSETS_ROOT): MODEL_VOLUME},
+	cpu=CPU_COUNT,
 	memory=4096,
 	timeout=3 * 60 * 60,
 )

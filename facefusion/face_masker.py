@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import List, Tuple
 
@@ -171,7 +172,22 @@ def _create_static_box_mask(crop_width : int, crop_height : int, face_mask_blur 
 	return box_mask
 
 
+_HOST_OPT_ENABLED = os.environ.get('FACEFUSION_HOST_OPT', '1') not in ('0', 'false', 'False')
+
+
 def create_box_mask(crop_vision_frame : VisionFrame, face_mask_blur : float, face_mask_padding : Padding) -> Mask:
+	if not _HOST_OPT_ENABLED:
+		crop_size = crop_vision_frame.shape[:2][::-1]
+		blur_amount = int(crop_size[0] * 0.5 * face_mask_blur)
+		blur_area = max(blur_amount // 2, 1)
+		box_mask : Mask = numpy.ones(crop_size).astype(numpy.float32)
+		box_mask[:max(blur_area, int(crop_size[1] * face_mask_padding[0] / 100)), :] = 0
+		box_mask[-max(blur_area, int(crop_size[1] * face_mask_padding[2] / 100)):, :] = 0
+		box_mask[:, :max(blur_area, int(crop_size[0] * face_mask_padding[3] / 100))] = 0
+		box_mask[:, -max(blur_area, int(crop_size[0] * face_mask_padding[1] / 100)):] = 0
+		if blur_amount > 0:
+			box_mask = cv2.GaussianBlur(box_mask, (0, 0), blur_amount * 0.25)
+		return box_mask
 	crop_height, crop_width = crop_vision_frame.shape[:2]
 	padding_key = (int(face_mask_padding[0]), int(face_mask_padding[1]), int(face_mask_padding[2]), int(face_mask_padding[3]))
 	return _create_static_box_mask(crop_width, crop_height, float(face_mask_blur), padding_key)
