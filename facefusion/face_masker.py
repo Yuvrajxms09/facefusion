@@ -155,19 +155,26 @@ def pre_check() -> bool:
 	return conditional_download_hashes(model_hash_set) and conditional_download_sources(model_source_set)
 
 
-def create_box_mask(crop_vision_frame : VisionFrame, face_mask_blur : float, face_mask_padding : Padding) -> Mask:
-	crop_size = crop_vision_frame.shape[:2][::-1]
-	blur_amount = int(crop_size[0] * 0.5 * face_mask_blur)
+@lru_cache(maxsize = 32)
+def _create_static_box_mask(crop_width : int, crop_height : int, face_mask_blur : float, face_mask_padding : Tuple[int, int, int, int]) -> Mask:
+	blur_amount = int(crop_width * 0.5 * face_mask_blur)
 	blur_area = max(blur_amount // 2, 1)
-	box_mask : Mask = numpy.ones(crop_size).astype(numpy.float32)
-	box_mask[:max(blur_area, int(crop_size[1] * face_mask_padding[0] / 100)), :] = 0
-	box_mask[-max(blur_area, int(crop_size[1] * face_mask_padding[2] / 100)):, :] = 0
-	box_mask[:, :max(blur_area, int(crop_size[0] * face_mask_padding[3] / 100))] = 0
-	box_mask[:, -max(blur_area, int(crop_size[0] * face_mask_padding[1] / 100)):] = 0
+	box_mask : Mask = numpy.ones((crop_height, crop_width), dtype = numpy.float32)
+	box_mask[:max(blur_area, int(crop_height * face_mask_padding[0] / 100)), :] = 0
+	box_mask[-max(blur_area, int(crop_height * face_mask_padding[2] / 100)):, :] = 0
+	box_mask[:, :max(blur_area, int(crop_width * face_mask_padding[3] / 100))] = 0
+	box_mask[:, -max(blur_area, int(crop_width * face_mask_padding[1] / 100)):] = 0
 
 	if blur_amount > 0:
 		box_mask = cv2.GaussianBlur(box_mask, (0, 0), blur_amount * 0.25)
+	box_mask.flags.writeable = False
 	return box_mask
+
+
+def create_box_mask(crop_vision_frame : VisionFrame, face_mask_blur : float, face_mask_padding : Padding) -> Mask:
+	crop_height, crop_width = crop_vision_frame.shape[:2]
+	padding_key = (int(face_mask_padding[0]), int(face_mask_padding[1]), int(face_mask_padding[2]), int(face_mask_padding[3]))
+	return _create_static_box_mask(crop_width, crop_height, float(face_mask_blur), padding_key)
 
 
 def create_occlusion_mask(crop_vision_frame : VisionFrame) -> Mask:

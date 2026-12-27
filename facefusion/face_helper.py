@@ -5,6 +5,7 @@ import cv2
 import numpy
 from cv2.typing import Size
 
+from facefusion import profiler
 from facefusion.types import Anchors, Angle, BoundingBox, Distance, FaceDetectorModel, FaceLandmark5, FaceLandmark68, Mask, Matrix, Points, Scale, Score, Translation, VisionFrame, WarpTemplate, WarpTemplateSet
 
 WARP_TEMPLATE_SET : WarpTemplateSet =\
@@ -140,19 +141,26 @@ def warp_face_by_translation(temp_vision_frame : VisionFrame, translation : Tran
 	return crop_vision_frame, affine_matrix
 
 
-def paste_back(temp_vision_frame : VisionFrame, crop_vision_frame : VisionFrame, crop_mask : Mask, affine_matrix : Matrix, track_token : Optional[object] = None) -> VisionFrame:
-	paste_bounding_box, paste_matrix = calculate_paste_area(temp_vision_frame, crop_vision_frame, affine_matrix)
-	x1, y1, x2, y2 = paste_bounding_box
-	paste_width = x2 - x1
-	paste_height = y2 - y1
-	inverse_mask = cv2.warpAffine(crop_mask, paste_matrix, (paste_width, paste_height)).clip(0, 1)
-	inverse_mask = numpy.expand_dims(inverse_mask, axis = -1)
-	inverse_vision_frame = cv2.warpAffine(crop_vision_frame, paste_matrix, (paste_width, paste_height), borderMode = cv2.BORDER_REPLICATE)
-	temp_vision_frame = temp_vision_frame.copy()
-	paste_vision_frame = temp_vision_frame[y1:y2, x1:x2]
-	paste_vision_frame = paste_vision_frame * (1 - inverse_mask) + inverse_vision_frame * inverse_mask
-	temp_vision_frame[y1:y2, x1:x2] = paste_vision_frame.astype(temp_vision_frame.dtype)
-	return temp_vision_frame
+def paste_back(temp_vision_frame : VisionFrame, crop_vision_frame : VisionFrame, crop_mask : Mask, affine_matrix : Matrix, track_token : Optional[object] = None, copy_frame : bool = True) -> VisionFrame:
+	with profiler.stage('compositor_temporal'):
+		paste_bounding_box, paste_matrix = calculate_paste_area(temp_vision_frame, crop_vision_frame, affine_matrix)
+		x1, y1, x2, y2 = paste_bounding_box
+		paste_width = x2 - x1
+		paste_height = y2 - y1
+		if paste_width <= 0 or paste_height <= 0:
+			return temp_vision_frame.copy() if copy_frame else temp_vision_frame
+		inverse_mask = cv2.warpAffine(crop_mask, paste_matrix, (paste_width, paste_height))
+		numpy.clip(inverse_mask, 0.0, 1.0, out = inverse_mask)
+		inverse_mask = inverse_mask[:, :, numpy.newaxis]
+		inverse_vision_frame = cv2.warpAffine(crop_vision_frame, paste_matrix, (paste_width, paste_height), borderMode = cv2.BORDER_REPLICATE)
+		if copy_frame:
+			temp_vision_frame = temp_vision_frame.copy()
+		paste_vision_frame = temp_vision_frame[y1:y2, x1:x2].astype(numpy.float32)
+		inv_frame_f32 = inverse_vision_frame if inverse_vision_frame.dtype == numpy.float32 else inverse_vision_frame.astype(numpy.float32)
+		paste_vision_frame *= (numpy.float32(1.0) - inverse_mask)
+		paste_vision_frame += inv_frame_f32 * inverse_mask
+		temp_vision_frame[y1:y2, x1:x2] = paste_vision_frame.astype(temp_vision_frame.dtype)
+		return temp_vision_frame
 
 
 def calculate_paste_area(temp_vision_frame : VisionFrame, crop_vision_frame : VisionFrame, affine_matrix : Matrix) -> Tuple[BoundingBox, Matrix]:

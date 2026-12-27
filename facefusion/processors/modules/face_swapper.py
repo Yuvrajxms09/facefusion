@@ -1,3 +1,4 @@
+import os
 from argparse import ArgumentParser
 from functools import lru_cache
 from typing import List, Optional, Tuple, Dict, Any
@@ -43,6 +44,9 @@ except Exception:
     _HAS_CUPY = False
 
 _GPU_MODEL_STATS: Dict[Tuple[float, ...], Any] = {}
+_CPU_MODEL_STATS: Dict[Tuple[float, ...], Any] = {}
+_SOURCE_KEY_CACHE: Dict[Tuple[Any, ...], str] = {}
+_SUPPORTS_BATCH_CACHE: Dict[int, bool] = {}
 
 # Dynamic strategy heuristic for CPU/CoreML
 _HEURISTIC_FRAMES_TO_OBSERVE = 12
@@ -649,8 +653,19 @@ def _swap_face_to_layers(prepared_source: Dict[str, Any], target_face: Face, bas
 
 def _build_source_key() -> str:
 	"""Create a stable key for current source(s) and model to cache face/embedding."""
-	source_paths = state_manager.get_item('source_paths') or []
+	source_paths = tuple(state_manager.get_item('source_paths') or ())
 	model_name = get_model_name()
+	stat_sig = [ model_name ]
+	for p in source_paths:
+		try:
+			st = os.stat(p)
+			stat_sig.append((p, st.st_mtime_ns, st.st_size))
+		except Exception:
+			stat_sig.append((p, 0, 0))
+	cache_key = tuple(stat_sig)
+	cached = _SOURCE_KEY_CACHE.get(cache_key)
+	if cached is not None:
+		return cached
 	parts : List[str] = [model_name]
 	for p in source_paths:
 		try:
@@ -658,7 +673,9 @@ def _build_source_key() -> str:
 				parts.append(create_hash(f.read()))
 		except Exception:
 			parts.append(p)
-	return '|'.join(parts)
+	key = '|'.join(parts)
+	_SOURCE_KEY_CACHE[cache_key] = key
+	return key
 
 def _get_cached_source_face(source_vision_frames : List[VisionFrame]) -> Optional[Face]:
 	key = _build_source_key()
@@ -690,6 +707,10 @@ def _get_cached_source_embedding(source_face : Face) -> Optional[Embedding]:
 def _supports_batch() -> bool:
 	"""Conservatively detect if model supports batching on both inputs."""
 	face_swapper = get_inference_pool().get('face_swapper')
+	session_id = id(face_swapper)
+	cached = _SUPPORTS_BATCH_CACHE.get(session_id)
+	if cached is not None:
+		return cached
 	try:
 		inputs = face_swapper.get_inputs()
 	except Exception:
@@ -703,6 +724,7 @@ def _supports_batch() -> bool:
 		# Dynamic or unknown dims are represented by None or strings in ORT
 		if isinstance(b, int) and b == 1:
 			batch_ok = False
+	_SUPPORTS_BATCH_CACHE[session_id] = batch_ok
 	return batch_ok
 
 def _prepare_crop_frame_batch(frames : List[VisionFrame], as_gpu : bool = False) -> Any:
@@ -732,6 +754,19 @@ def _prepare_crop_frame_batch_gpu(frames : List[VisionFrame]) -> "cp.ndarray":
 	arr_gpu = cp.transpose(arr_gpu, (0, 3, 1, 2)).astype(cp.float32, copy = False)
 	return arr_gpu
 
+
+
+def _get_model_stats_cpu(model_mean : Any, model_standard_deviation : Any) -> Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+	key = tuple(map(float, model_mean)) + tuple(map(float, model_standard_deviation))
+	stats = _CPU_MODEL_STATS.get(key)
+	if stats is None:
+		mean_f32 = numpy.asarray(model_mean, dtype = numpy.float32).reshape(1, 1, 3)
+		std_f32 = numpy.asarray(model_standard_deviation, dtype = numpy.float32).reshape(1, 1, 3)
+		scale_f32 = (numpy.float32(1.0 / 255.0) / std_f32).astype(numpy.float32)
+		bias_f32 = (-mean_f32 / std_f32).astype(numpy.float32)
+		stats = (mean_f32, std_f32, scale_f32, bias_f32)
+		_CPU_MODEL_STATS[key] = stats
+	return stats
 
 
 def _get_model_stats_gpu(model_mean : Any, model_standard_deviation : Any) -> Tuple["cp.ndarray", "cp.ndarray", "cp.ndarray"]:
@@ -783,6 +818,14 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 	# Record face count for dynamic heuristic
 	_record_face_count_for_heuristic(len(target_faces))
 
+	# The common single-face / no-tiling case gains nothing from the batch path and
+	# pays extra tracking/sorting/setup cost, so dispatch directly before batch prep.
+	if len(target_faces) == 1 and pixel_boost_total <= 1:
+		tface = target_faces[0]
+		if target_vision_frame.shape[:2] != temp_vision_frame.shape[:2]:
+			tface = scale_face(tface, target_vision_frame, temp_vision_frame)
+		return swap_face(source_face, tface, temp_vision_frame)
+
 	# Prepare per-tile inputs
 	tile_inputs : List[VisionFrame] = []
 	map_items : List[Dict[str, Any]] = []  # map tile index to face index and bookkeeping
@@ -803,54 +846,51 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 	# CRITICAL FIX: Sort faces by track_id to ensure stable batch index mapping
 	# This prevents face A and face B from swapping batch slots between frames
 	track_tokens_unsorted : Dict[int, Optional[int]] = {}
-	try:
-		tracker_instance = face_tracker.get_tracker()
+	with profiler.stage('face_tracking'):
+		try:
+			tracker_instance = face_tracker.get_tracker()
+			for face_index, scaled_face in enumerate(scaled_faces_unsorted):
+				track_id = tracker_instance.get_track_token(scaled_face)
+				track_tokens_unsorted[face_index] = track_id
+		except Exception:
+			track_tokens_unsorted = { face_index: None for face_index in range(len(scaled_faces_unsorted)) }
+
+		# Sort faces by track_id (None/untracked faces go last, stable order)
+		face_track_pairs = []
 		for face_index, scaled_face in enumerate(scaled_faces_unsorted):
-			track_id = tracker_instance.get_track_token(scaled_face)
-			track_tokens_unsorted[face_index] = track_id
-	except Exception:
-		track_tokens_unsorted = { face_index: None for face_index in range(len(scaled_faces_unsorted)) }
+			track_id = track_tokens_unsorted.get(face_index)
+			# Use (track_id, face_index) as sort key: track_id primary, face_index secondary for stability
+			sort_key = (track_id if track_id is not None else float('inf'), face_index)
+			face_track_pairs.append((sort_key, scaled_face, track_id))
 
-	# Sort faces by track_id (None/untracked faces go last, stable order)
-	face_track_pairs = []
-	for face_index, scaled_face in enumerate(scaled_faces_unsorted):
-		track_id = track_tokens_unsorted.get(face_index)
-		# Use (track_id, face_index) as sort key: track_id primary, face_index secondary for stability
-		sort_key = (track_id if track_id is not None else float('inf'), face_index)
-		face_track_pairs.append((sort_key, scaled_face, track_id))
+		# Sort by track_id to ensure same faces always get same batch slots
+		face_track_pairs.sort(key=lambda x: x[0])
 
-	# Sort by track_id to ensure same faces always get same batch slots
-	face_track_pairs.sort(key=lambda x: x[0])
-
-	# Extract sorted faces and rebuild track_tokens mapping
-	scaled_faces : List[Face] = [pair[1] for pair in face_track_pairs]
-	track_tokens : Dict[int, Optional[str]] = {}
-	for new_index, (_, _, track_id) in enumerate(face_track_pairs):
-		track_tokens[new_index] = str(track_id) if track_id is not None else None
-
-	# The common single-face / no-tiling case gains nothing from the batch path and
-	# pays extra Cupy/IO-binding setup cost, so keep the lean sequential swap.
-	if len(scaled_faces) == 1 and pixel_boost_total <= 1:
-		return swap_face(source_face, scaled_faces[0], temp_vision_frame)
+		# Extract sorted faces and rebuild track_tokens mapping
+		scaled_faces : List[Face] = [pair[1] for pair in face_track_pairs]
+		track_tokens : Dict[int, Optional[str]] = {}
+		for new_index, (_, _, track_id) in enumerate(face_track_pairs):
+			track_tokens[new_index] = str(track_id) if track_id is not None else None
 
 	for face_index, tface in enumerate(scaled_faces):
-		# Pass track_token to warp to enable temporal smoothing of affine transforms
-		track_token = track_tokens.get(face_index)
-		crop_frame, affine_matrix = warp_face_by_face_landmark_5(temp_vision_frame, tface.landmark_set.get('5/68'), model_template, pixel_boost_size, track_token=track_token)
-		# Precompute content-agnostic masks
-		masks = []
-		if 'box' in state_manager.get_item('face_mask_types'):
-			masks.append(create_box_mask(crop_frame, state_manager.get_item('face_mask_blur'), state_manager.get_item('face_mask_padding')))
-		if 'occlusion' in state_manager.get_item('face_mask_types'):
-			masks.append(create_occlusion_mask(crop_frame))
-		box_occ_masks[face_index] = masks
+		with profiler.stage('crop_preprocessing'):
+			# Pass track_token to warp to enable temporal smoothing of affine transforms
+			track_token = track_tokens.get(face_index)
+			crop_frame, affine_matrix = warp_face_by_face_landmark_5(temp_vision_frame, tface.landmark_set.get('5/68'), model_template, pixel_boost_size, track_token=track_token)
+			# Precompute content-agnostic masks
+			masks = []
+			if 'box' in state_manager.get_item('face_mask_types'):
+				masks.append(create_box_mask(crop_frame, state_manager.get_item('face_mask_blur'), state_manager.get_item('face_mask_padding')))
+			if 'occlusion' in state_manager.get_item('face_mask_types'):
+				masks.append(create_occlusion_mask(crop_frame))
+			box_occ_masks[face_index] = masks
 
-		# Pixel boost tiles
-		tiles = implode_pixel_boost(crop_frame, pixel_boost_total, model_size)
-		# Prepare tiles for model input
-		for tile_idx in range(tiles.shape[0]):
-			tile_inputs.append(tiles[tile_idx])
-			map_items.append({'face_index': face_index, 'affine': affine_matrix})
+			# Pixel boost tiles
+			tiles = implode_pixel_boost(crop_frame, pixel_boost_total, model_size)
+			# Prepare tiles for model input
+			for tile_idx in range(tiles.shape[0]):
+				tile_inputs.append(tiles[tile_idx])
+				map_items.append({'face_index': face_index, 'affine': affine_matrix})
 
 		# If nothing to process, return
 		if not tile_inputs:
@@ -928,7 +968,8 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 				end = min(cursor + runner.max_batch, batch_total)
 				src_slice = src_cu[cursor:end]
 				tgt_slice = target_inputs_batch_gpu[cursor:end]
-				run_out = runner.run(src_slice, tgt_slice)
+				with profiler.stage('face_swap_inference'):
+					run_out = runner.run(src_slice, tgt_slice)
 				outputs_parts.append(run_out)
 				cursor = end
 			if outputs_parts:
@@ -955,8 +996,9 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 				io_binding.bind_input(name = tgt_name, device_type = 'cuda', device_id = device_id, element_type = numpy.float32, shape = tuple(tgt_cu.shape), buffer_ptr = tgt_cu.data.ptr)
 				io_binding.bind_output(name = out_name, device_type = 'cuda', device_id = device_id, shape = (N, C, H, W), buffer_ptr = out_cu.data.ptr)
 				t_run_start = time()
-				with conditional_thread_semaphore():
-					face_swapper.run_with_iobinding(io_binding)
+				with profiler.stage('face_swap_inference'):
+					with conditional_thread_semaphore():
+						face_swapper.run_with_iobinding(io_binding)
 				t_run_end = time()
 				outputs_batch = out_cu
 			except Exception:
@@ -972,8 +1014,9 @@ def swap_faces_batch(source_face : Face, target_faces : List[Face], target_visio
 				if face_swapper_input.name == 'target':
 					face_swapper_inputs[face_swapper_input.name] = target_inputs_batch_cpu
 			t_run_start = time()
-			with conditional_thread_semaphore():
-				outputs_batch = face_swapper.run(None, face_swapper_inputs)[0]
+			with profiler.stage('face_swap_inference'):
+				with conditional_thread_semaphore():
+					outputs_batch = face_swapper.run(None, face_swapper_inputs)[0]
 			t_run_end = time()
 	else:
 		# Fallback: parallelize by face with precomputed source, then paste sequentially
@@ -1052,31 +1095,34 @@ def swap_face(source_face : Face, target_face : Face, temp_vision_frame : Vision
 	track_token = None
 	try:
 		tracker_instance = face_tracker.get_tracker()
-		track_id = tracker_instance.get_track_token(target_face)
-		if track_id is not None:
-			track_token = str(track_id)
-		# Confidence gating: skip swap if confidence dropped significantly
-		if face_tracker.is_enabled() and not tracker_instance.should_use_face(target_face):
-			# Low confidence frame - return unmodified to avoid injecting garbage
-			# The temporal smoothing in compositor will handle the gap gracefully
-			return temp_vision_frame
+		with profiler.stage('face_tracking'):
+			track_id = tracker_instance.get_track_token(target_face)
+			if track_id is not None:
+				track_token = str(track_id)
+			# Confidence gating: skip swap if confidence dropped significantly
+			if face_tracker.is_enabled() and not tracker_instance.should_use_face(target_face):
+				# Low confidence frame - return unmodified to avoid injecting garbage
+				# The temporal smoothing in compositor will handle the gap gracefully
+				return temp_vision_frame
 	except Exception:
 		track_token = None
-	crop_vision_frame, affine_matrix = warp_face_by_face_landmark_5(temp_vision_frame, target_face.landmark_set.get('5/68'), model_template, pixel_boost_size, track_token=track_token)
-	temp_vision_frames = []
-	crop_masks = []
+	with profiler.stage('crop_preprocessing'):
+		crop_vision_frame, affine_matrix = warp_face_by_face_landmark_5(temp_vision_frame, target_face.landmark_set.get('5/68'), model_template, pixel_boost_size, track_token=track_token)
+		temp_vision_frames = []
+		crop_masks = []
 
-	if 'box' in state_manager.get_item('face_mask_types'):
-		box_mask = create_box_mask(crop_vision_frame, state_manager.get_item('face_mask_blur'), state_manager.get_item('face_mask_padding'))
-		crop_masks.append(box_mask)
+		if 'box' in state_manager.get_item('face_mask_types'):
+			box_mask = create_box_mask(crop_vision_frame, state_manager.get_item('face_mask_blur'), state_manager.get_item('face_mask_padding'))
+			crop_masks.append(box_mask)
 
-	if 'occlusion' in state_manager.get_item('face_mask_types'):
-		occlusion_mask = create_occlusion_mask(crop_vision_frame)
-		crop_masks.append(occlusion_mask)
+		if 'occlusion' in state_manager.get_item('face_mask_types'):
+			occlusion_mask = create_occlusion_mask(crop_vision_frame)
+			crop_masks.append(occlusion_mask)
 
 	# Fast path when pixel boost is 1: avoid reshape/loop overhead
 	if pixel_boost_total <= 1:
-		pixel_boost_vision_frame = prepare_crop_frame(crop_vision_frame)
+		with profiler.stage('crop_preprocessing'):
+			pixel_boost_vision_frame = prepare_crop_frame(crop_vision_frame)
 		pixel_boost_vision_frame = forward_swap_face(source_face, target_face, pixel_boost_vision_frame)
 		crop_vision_frame = normalize_crop_frame(pixel_boost_vision_frame)
 	else:
@@ -1116,14 +1162,17 @@ def forward_swap_face(source_face : Face, target_face : Face, crop_vision_frame 
 			if model_type in [ 'blendswap', 'uniface' ]:
 				face_swapper_inputs[face_swapper_input.name] = prepare_source_frame(source_face)
 			else:
-				source_embedding = prepare_source_embedding(source_face)
+				source_embedding = _get_cached_source_embedding(source_face)
+				if source_embedding is None:
+					source_embedding = prepare_source_embedding(source_face)
 				source_embedding = balance_source_embedding(source_embedding, target_face.embedding)
 				face_swapper_inputs[face_swapper_input.name] = source_embedding
 		if face_swapper_input.name == 'target':
 			face_swapper_inputs[face_swapper_input.name] = crop_vision_frame
 
-	with conditional_thread_semaphore():
-		crop_vision_frame = face_swapper.run(None, face_swapper_inputs)[0][0]
+	with profiler.stage('face_swap_inference'):
+		with conditional_thread_semaphore():
+			crop_vision_frame = face_swapper.run(None, face_swapper_inputs)[0][0]
 
 	return crop_vision_frame
 
@@ -1204,29 +1253,40 @@ def convert_source_embedding(source_embedding : Embedding) -> Tuple[Embedding, E
 
 
 def prepare_crop_frame(crop_vision_frame : VisionFrame) -> VisionFrame:
-	model_mean = get_model_options().get('mean')
-	model_standard_deviation = get_model_options().get('standard_deviation')
-
-	crop_vision_frame = crop_vision_frame[:, :, ::-1] / 255.0
-	crop_vision_frame = (crop_vision_frame - model_mean) / model_standard_deviation
-	crop_vision_frame = crop_vision_frame.transpose(2, 0, 1)
-	crop_vision_frame = numpy.expand_dims(crop_vision_frame, axis = 0).astype(numpy.float32)
-	return crop_vision_frame
+	model_options = get_model_options()
+	model_mean = model_options.get('mean')
+	model_std = model_options.get('standard_deviation')
+	if model_std[0] == model_std[1] == model_std[2]:
+		mean_bgr = (model_mean[2] * 255.0, model_mean[1] * 255.0, model_mean[0] * 255.0)
+		return cv2.dnn.blobFromImage(
+			crop_vision_frame,
+			scalefactor = 1.0 / (255.0 * model_std[0]),
+			mean = mean_bgr,
+			swapRB = True,
+			crop = False,
+		)
+	_, _, scale_f32, bias_f32 = _get_model_stats_cpu(model_mean, model_std)
+	crop_f32 = crop_vision_frame[:, :, ::-1].astype(numpy.float32)
+	crop_f32 *= scale_f32
+	crop_f32 += bias_f32
+	return numpy.ascontiguousarray(crop_f32.transpose(2, 0, 1))[numpy.newaxis, ...]
 
 
 def normalize_crop_frame(crop_vision_frame : VisionFrame) -> VisionFrame:
-	model_type = get_model_options().get('type')
-	model_mean = get_model_options().get('mean')
-	model_standard_deviation = get_model_options().get('standard_deviation')
+	model_options = get_model_options()
+	model_type = model_options.get('type')
+	mean_f32, std_f32, _, _ = _get_model_stats_cpu(model_options.get('mean'), model_options.get('standard_deviation'))
 
-	crop_vision_frame = crop_vision_frame.transpose(1, 2, 0)
+	crop_f32 = crop_vision_frame.transpose(1, 2, 0)
+	if crop_f32.dtype != numpy.float32:
+		crop_f32 = crop_f32.astype(numpy.float32)
 
 	if model_type in [ 'ghost', 'hififace', 'hyperswap', 'uniface' ]:
-		crop_vision_frame = crop_vision_frame * model_standard_deviation + model_mean
+		crop_f32 = crop_f32 * std_f32 + mean_f32
 
-	crop_vision_frame = crop_vision_frame.clip(0, 1)
-	crop_vision_frame = crop_vision_frame[:, :, ::-1] * 255
-	return crop_vision_frame
+	numpy.clip(crop_f32, 0.0, 1.0, out = crop_f32)
+	crop_f32 = crop_f32[:, :, ::-1] * numpy.float32(255.0)
+	return crop_f32
 
 
 def extract_source_face(source_vision_frames : List[VisionFrame]) -> Optional[Face]:
@@ -1250,10 +1310,12 @@ def process_frame(inputs : FaceSwapperInputs) -> VisionFrame:
     temp_vision_frame = inputs.get('temp_vision_frame')
     # Cache source face across frames for multi-thread speed
     source_face = _get_cached_source_face(source_vision_frames)
-    target_faces = select_faces(reference_vision_frame, target_vision_frame)
+    with profiler.stage('face_detection'):
+        target_faces = select_faces(reference_vision_frame, target_vision_frame)
 
     if source_face and target_faces:
         # Batch all faces + pixel boost tiles through a single ONNX run
-        temp_vision_frame = swap_faces_batch(source_face, target_faces, target_vision_frame, temp_vision_frame)
+        with profiler.stage('face_swap_frame'):
+            temp_vision_frame = swap_faces_batch(source_face, target_faces, target_vision_frame, temp_vision_frame)
 
     return temp_vision_frame

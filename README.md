@@ -55,6 +55,64 @@ Documentation
 Read the [documentation](https://docs.facefusion.io) for a deep dive.
 
 
+Modal
+-----
+
+The repository includes a Modal deployment for the Gradio UI. It uses a Modal
+Volumes v2 volume for the default model files and keeps one GPU-backed UI
+container available on demand, scaling the GPU container to zero when idle.
+TensorRT engine and timing caches are also stored in the same persistent
+volume.
+
+Create the volume, download the default model set, validate the GPU runtime, and deploy:
+
+```
+modal volume create facefusion-fast-models --version 2
+modal run modal_app.py::prepare_assets
+modal run modal_app.py::health_check
+modal deploy modal_app.py
+```
+
+The deployment URL is printed by `modal deploy`. The default GPU is an
+`A100-40GB`; set `FACEFUSION_MODAL_GPU` before deploying to select another
+Modal GPU type. The app uses `min_containers=0`, so the first request after an
+idle period incurs a cold start but no GPU is reserved while idle.
+
+Run the README benchmark as a detached Modal task so it continues if the local
+terminal or laptop disconnects:
+
+```
+FACEFUSION_MODAL_GPU=T4 modal run --detach modal_app.py::readme_benchmarks
+```
+
+The benchmark runs the documented five-cycle warm CUDA and TensorRT legs at
+240p on T4, which is the project's current benchmark reference because it is
+the closest measured match to the README figures. The TensorRT engine, timing,
+and profile cache is committed to the
+`facefusion-fast-models` Volume when the task exits. Use the app ID printed by
+Modal with `modal app logs <app-id>` to inspect it, or `modal app stop <app-id>`
+to stop it deliberately.
+
+To run only one provider, set `FACEFUSION_BENCHMARK_PROVIDERS` to `cuda` or
+`tensorrt` before the command.
+
+Capture the warmed TensorRT path on T4 with these detached profiling jobs:
+
+```
+FACEFUSION_MODAL_GPU=T4 modal run --detach modal_app.py::pytorch_profile
+FACEFUSION_MODAL_GPU=T4 modal run --detach modal_app.py::nsight_systems_profile
+```
+
+Run `pytorch_profile` first. It captures CPU and CUDA activities with shapes
+and memory for one warmed request. Run `nsight_systems_profile` after using the
+stage summary to identify the slow stage. Both jobs enforce T4 and TensorRT;
+they do not launch A100 or L4 profiling runs. Raw artifacts, manifests, and
+checksums are written to the separate `facefusion-fast-profiles` Volume.
+
+See [`docs/modal-benchmark-report.md`](docs/modal-benchmark-report.md) for the
+hardware comparison, cache inventory, and optimization audit.
+
+
 # Benchmark Improvements
 -----------------------
 

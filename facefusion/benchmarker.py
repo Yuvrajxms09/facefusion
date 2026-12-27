@@ -2,11 +2,12 @@ import hashlib
 import os
 import statistics
 import tempfile
+from contextlib import nullcontext
 from time import perf_counter
 from typing import Generator, List
 
 import facefusion.choices
-from facefusion import content_analyser, core, state_manager
+from facefusion import content_analyser, core, profiler, state_manager
 from facefusion.cli_helper import render_table
 from facefusion.download import conditional_download, resolve_download_url
 from facefusion.face_store import clear_static_faces
@@ -59,6 +60,7 @@ def cycle(cycle_count : int) -> BenchmarkCycleSet:
 
 	if state_manager.get_item('benchmark_mode') == 'warm':
 		core.conditional_process()
+	profiler.reset_stage_metrics()
 
 	for index in range(cycle_count):
 		if state_manager.get_item('benchmark_mode') == 'cold':
@@ -67,7 +69,9 @@ def cycle(cycle_count : int) -> BenchmarkCycleSet:
 			clear_static_faces()
 
 		start_time = perf_counter()
-		core.conditional_process()
+		capture_context = profiler.capture_request() if index == 0 else nullcontext()
+		with capture_context:
+			core.conditional_process()
 		end_time = perf_counter()
 		process_times.append(end_time - start_time)
 

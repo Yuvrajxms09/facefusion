@@ -34,7 +34,7 @@ except Exception:  # pragma: no cover - optional dependency
     cvcuda = None  # type: ignore
     _HAS_CVCUDA = False
 
-from facefusion import logger
+from facefusion import logger, profiler
 
 
 DecodeCallback = Callable[[int, numpy.ndarray], numpy.ndarray]
@@ -202,8 +202,9 @@ class NvdecNvencPipeline:
         def submit_job(index: int, cpu_buffer: torch.Tensor, ready_event: torch.cuda.Event) -> Future[numpy.ndarray]:
 
             def _worker() -> numpy.ndarray:
-                ready_event.synchronize()
-                frame_np = cpu_buffer.numpy()
+                with profiler.stage('decode_resize'):
+                    ready_event.synchronize()
+                    frame_np = cpu_buffer.numpy()
                 result = process_frame(index, frame_np)
                 if not isinstance(result, numpy.ndarray):
                     raise RuntimeError('process_frame callback must return numpy.ndarray')
@@ -253,15 +254,16 @@ class NvdecNvencPipeline:
             self._encode_frame(index, processed_bgr)
 
     def _encode_frame(self, frame_index: int, frame_bgr: numpy.ndarray) -> None:
-        if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
-            raise ValueError('Encoded frame must have shape (H, W, 3)')
-        rgb_frame = numpy.ascontiguousarray(frame_bgr[..., ::-1])
-        rgb_tensor = torch.from_numpy(rgb_frame)
-        with torch.cuda.stream(self.encode_stream):
-            rgb_tensor = rgb_tensor.to(self.device, non_blocking=True)
-            rgb_tensor = rgb_tensor.unsqueeze(0)  # (1, H, W, 3)
-            nv12 = self._converter.rgb_to_nv12(rgb_tensor)
-            self._writer.encode_video(0, nv12, pts=frame_index)
+        with profiler.stage('encode'):
+            if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+                raise ValueError('Encoded frame must have shape (H, W, 3)')
+            rgb_frame = numpy.ascontiguousarray(frame_bgr[..., ::-1])
+            rgb_tensor = torch.from_numpy(rgb_frame)
+            with torch.cuda.stream(self.encode_stream):
+                rgb_tensor = rgb_tensor.to(self.device, non_blocking=True)
+                rgb_tensor = rgb_tensor.unsqueeze(0)  # (1, H, W, 3)
+                nv12 = self._converter.rgb_to_nv12(rgb_tensor)
+                self._writer.encode_video(0, nv12, pts=frame_index)
 
     def _acquire_buffer(self) -> torch.Tensor:
         if self._buffer_pool:

@@ -14,7 +14,7 @@ import cv2
 import numpy
 from tqdm import tqdm
 
-from facefusion import benchmarker, cli_helper, content_analyser, face_classifier, face_detector, face_landmarker, face_masker, face_recognizer, gpu_video_pipeline, hash_helper, logger, process_manager, state_manager, video_manager, voice_extractor, wording
+from facefusion import benchmarker, cli_helper, content_analyser, face_classifier, face_detector, face_landmarker, face_masker, face_recognizer, gpu_video_pipeline, hash_helper, logger, process_manager, profiler, state_manager, video_manager, voice_extractor, wording
 from facefusion.args import apply_args, collect_job_args, reduce_job_args, reduce_step_args
 from facefusion.audio import create_empty_audio_frame, get_audio_frame, get_voice_frame
 from facefusion.common_helper import get_first
@@ -617,11 +617,12 @@ def _flush_stream_future(inflight : Deque[Tuple[int, Future[numpy.ndarray]]], wr
 	if future.cancelled():
 		return False
 	frame_data = future.result()
-	if frame_data.dtype != numpy.uint8:
-		frame_data = frame_data.clip(0, 255).astype(numpy.uint8)
-	if writer.stdin:
-		writer.stdin.write(frame_data.tobytes())
-	progress.update()
+	with profiler.stage('encode'):
+		if frame_data.dtype != numpy.uint8:
+			frame_data = frame_data.clip(0, 255).astype(numpy.uint8)
+		if writer.stdin:
+			writer.stdin.write(frame_data.tobytes())
+		progress.update()
 	return True
 
 
@@ -648,9 +649,10 @@ def _build_stream_generator_pyav(target_path : str, temp_video_resolution : Tupl
 				continue
 			if trim_frame_end and frame_index > trim_frame_end:
 				break
-			frame_ndarray = frame.to_ndarray(format = 'bgr24')
-			if frame_ndarray.shape[0] != height or frame_ndarray.shape[1] != width:
-				frame_ndarray = cv2.resize(frame_ndarray, (width, height), interpolation = cv2.INTER_AREA)
+			with profiler.stage('decode_resize'):
+				frame_ndarray = frame.to_ndarray(format = 'bgr24')
+				if frame_ndarray.shape[0] != height or frame_ndarray.shape[1] != width:
+					frame_ndarray = cv2.resize(frame_ndarray, (width, height), interpolation = cv2.INTER_AREA)
 			yield frame_index, frame_ndarray
 
 	def cleanup() -> None:
@@ -701,8 +703,9 @@ def _build_stream_generator_ffmpeg(target_path : str, temp_video_resolution : Tu
 			if not buffer or len(buffer) < frame_size:
 				break
 			frame_index += 1
-			frame_array = numpy.frombuffer(buffer, dtype = numpy.uint8)
-			frame_ndarray = frame_array.reshape((height, width, 3))
+			with profiler.stage('decode_resize'):
+				frame_array = numpy.frombuffer(buffer, dtype = numpy.uint8)
+				frame_ndarray = frame_array.reshape((height, width, 3))
 			yield frame_index, frame_ndarray
 
 	def cleanup() -> None:

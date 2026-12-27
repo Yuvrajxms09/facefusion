@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import xml.etree.ElementTree as ElementTree
@@ -39,13 +40,14 @@ def create_inference_session_providers(execution_device_id : str, execution_prov
 				'cudnn_conv_algo_search': resolve_cudnn_conv_algo_search()
 			}))
 		if execution_provider == 'tensorrt':
+			trt_cache_path = os.environ.get('FACEFUSION_TRT_CACHE_PATH', '.caches')
 			inference_session_providers.append((facefusion.choices.execution_provider_set.get(execution_provider),
 			{
 				'device_id': execution_device_id,
 				'trt_engine_cache_enable': True,
-				'trt_engine_cache_path': '.caches',
+				'trt_engine_cache_path': trt_cache_path,
 				'trt_timing_cache_enable': True,
-				'trt_timing_cache_path': '.caches',
+				'trt_timing_cache_path': trt_cache_path,
 				'trt_builder_optimization_level': 5,
 				'trt_fp16_enable': True
 			}))
@@ -149,13 +151,18 @@ def detect_execution_devices() -> List[ExecutionDevice]:
 	return execution_devices
 
 
-def create_value_and_unit(text : str) -> Optional[ValueAndUnit]:
-	if ' ' in text:
-		value, unit = text.split()
+def create_value_and_unit(text : Optional[str]) -> Optional[ValueAndUnit]:
+	if not text or ' ' not in text:
+		return None
 
-		return\
-		{
-			'value': int(value),
-			'unit': str(unit)
-		}
-	return None
+	value_text, unit = text.split(maxsplit = 1)
+	try:
+		value = float(value_text)
+	except ValueError:
+		return None
+
+	return\
+	{
+		'value': int(value) if value.is_integer() else value,
+		'unit': unit
+	}

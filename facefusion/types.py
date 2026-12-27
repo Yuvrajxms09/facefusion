@@ -1,5 +1,5 @@
 from collections import namedtuple
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, TypeAlias, TypedDict
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, TypeAlias, TypedDict, Union
 
 import cv2
 import numpy
@@ -165,7 +165,7 @@ ExecutionProviderSet : TypeAlias = Dict[ExecutionProvider, ExecutionProviderValu
 InferenceSessionProvider : TypeAlias = Any
 ValueAndUnit = TypedDict('ValueAndUnit',
 {
-	'value' : int,
+	'value' : Union[int, float],
 	'unit' : str
 })
 ExecutionDeviceFramework = TypedDict('ExecutionDeviceFramework',
